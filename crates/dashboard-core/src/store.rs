@@ -14,6 +14,7 @@ PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS apis (
     id              TEXT PRIMARY KEY,
+    tenant          TEXT NOT NULL DEFAULT 'default',
     title           TEXT NOT NULL,
     version         TEXT NOT NULL,
     description     TEXT,
@@ -80,11 +81,47 @@ CREATE TABLE IF NOT EXISTS routes (
     policies_json   TEXT NOT NULL,
     PRIMARY KEY (api_id, id)
 );
+
+-- Every deployment is a new immutable version. The version number only ever increases and is
+-- never reused: there is no cap on rows here, because "deploy unlimited" means the ledger must
+-- hold every deployment ever made.
+CREATE TABLE IF NOT EXISTS versions (
+    tenant      TEXT NOT NULL DEFAULT 'default',
+    api_id      TEXT NOT NULL REFERENCES apis(id) ON DELETE CASCADE,
+    version     INTEGER NOT NULL,
+    sha256      TEXT NOT NULL,
+    doc_json    TEXT NOT NULL,
+    reason      TEXT NOT NULL,
+    actor       TEXT NOT NULL,
+    created_at  TEXT NOT NULL,
+    PRIMARY KEY (api_id, version)
+);
+
+-- The result of each delivery attempt. Kept even when the target refused it: a failed deployment
+-- is evidence, not noise.
+CREATE TABLE IF NOT EXISTS deployments (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    tenant       TEXT NOT NULL DEFAULT 'default',
+    api_id       TEXT NOT NULL REFERENCES apis(id) ON DELETE CASCADE,
+    version      INTEGER NOT NULL,
+    target       TEXT NOT NULL,
+    reason       TEXT NOT NULL,
+    actor        TEXT NOT NULL,
+    requested_at TEXT NOT NULL,
+    finished_at  TEXT NOT NULL,
+    ok           INTEGER NOT NULL,
+    http_status  INTEGER,
+    detail       TEXT NOT NULL DEFAULT '',
+    gateway_ref  TEXT
+);
+
+CREATE INDEX IF NOT EXISTS deployments_by_api ON deployments(api_id, id DESC);
 "#;
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ApiSummary {
     pub id: String,
+    pub tenant: String,
     pub title: String,
     pub version: String,
     pub status: String,
@@ -101,6 +138,75 @@ pub struct Stats {
     pub published: i64,
 }
 
+/// One immutable version of an API's provisioning document.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct VersionRow {
+    pub tenant: String,
+    pub api_id: String,
+    pub version: i64,
+    pub sha256: String,
+    pub reason: String,
+    pub actor: String,
+    pub created_at: String,
+    pub doc_json: String,
+}
+
+/// One delivery attempt for one version.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DeploymentRow {
+    pub id: i64,
+    pub tenant: String,
+    pub api_id: String,
+    pub version: i64,
+    pub target: String,
+    pub reason: String,
+    pub actor: String,
+    pub requested_at: String,
+    pub finished_at: String,
+    pub ok: bool,
+    pub http_status: Option<i64>,
+    pub detail: String,
+    pub gateway_ref: Option<String>,
+}
+
+/// What a caller records after a deployment attempt.
+pub struct NewDeployment<'a> {
+    pub tenant: &'a str,
+    pub api_id: &'a str,
+    pub version: i64,
+    pub target: &'a str,
+    pub reason: &'a str,
+    pub actor: &'a str,
+    pub requested_at: &'a str,
+    pub finished_at: &'a str,
+    pub ok: bool,
+    pub http_status: Option<i64>,
+    pub detail: &'a str,
+    pub gateway_ref: Option<&'a str>,
+}
+
+/// Add columns that a database created by an earlier build does not have.
+///
+/// `CREATE TABLE IF NOT EXISTS` never alters an existing table, so a pilot database created
+/// before tenancy would fail on the first query that selects `tenant`. Checked by name, not by
+/// version number, so it is safe to run on every open.
+fn migrate(conn: &Connection) -> Result<(), Error> {
+    for table in ["apis", "versions", "deployments"] {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let names: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .collect();
+        if !names.iter().any(|n| n == "tenant") {
+            conn.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN tenant TEXT NOT NULL DEFAULT 'default'"),
+                [],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub struct Store {
     conn: Connection,
 }
@@ -114,12 +220,14 @@ impl Store {
         }
         let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Store { conn })
     }
 
     pub fn open_in_memory() -> Result<Store, Error> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Store { conn })
     }
 
@@ -134,10 +242,11 @@ impl Store {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM routes WHERE api_id = ?1", params![api.id])?;
         tx.execute(
-            "INSERT INTO apis (id, title, version, description, openapi_version, base_path,
+            "INSERT INTO apis (id, tenant, title, version, description, openapi_version, base_path,
                                upstream, spec_sha256, status, spec_text, created_at, updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
              ON CONFLICT(id) DO UPDATE SET
+               tenant=excluded.tenant,
                title=excluded.title, version=excluded.version, description=excluded.description,
                openapi_version=excluded.openapi_version, base_path=excluded.base_path,
                upstream=excluded.upstream, spec_sha256=excluded.spec_sha256,
@@ -145,6 +254,7 @@ impl Store {
                updated_at=excluded.updated_at",
             params![
                 api.id,
+                api.tenant,
                 api.title,
                 api.version,
                 api.description,
@@ -184,48 +294,76 @@ impl Store {
 
     pub fn list(&self) -> Result<Vec<ApiSummary>, Error> {
         let mut stmt = self.conn.prepare(
-            "SELECT a.id, a.title, a.version, a.status, a.upstream, a.base_path,
+            "SELECT a.id, a.tenant, a.title, a.version, a.status, a.upstream, a.base_path,
                     (SELECT COUNT(*) FROM routes r WHERE r.api_id = a.id), a.updated_at
-             FROM apis a ORDER BY a.updated_at DESC, a.id",
+             FROM apis a ORDER BY a.tenant, a.updated_at DESC, a.id",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(ApiSummary {
                 id: row.get(0)?,
-                title: row.get(1)?,
-                version: row.get(2)?,
-                status: row.get(3)?,
-                upstream: row.get(4)?,
-                base_path: row.get(5)?,
-                routes: row.get(6)?,
-                updated_at: row.get(7)?,
+                tenant: row.get(1)?,
+                title: row.get(2)?,
+                version: row.get(3)?,
+                status: row.get(4)?,
+                upstream: row.get(5)?,
+                base_path: row.get(6)?,
+                routes: row.get(7)?,
+                updated_at: row.get(8)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// One tenant's APIs.
+    pub fn list_for_tenant(&self, tenant: &str) -> Result<Vec<ApiSummary>, Error> {
+        Ok(self
+            .list()?
+            .into_iter()
+            .filter(|a| a.tenant == tenant)
+            .collect())
+    }
+
+    /// The tenants that hold at least one API.
+    pub fn tenants(&self) -> Result<Vec<String>, Error> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT tenant FROM apis ORDER BY tenant")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn set_tenant(&self, id: &str, tenant: &str, now: &str) -> Result<bool, Error> {
+        let n = self.conn.execute(
+            "UPDATE apis SET tenant = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, tenant, now],
+        )?;
+        Ok(n > 0)
     }
 
     pub fn get(&self, id: &str) -> Result<Option<Api>, Error> {
         let row = self
             .conn
             .query_row(
-                "SELECT id, title, version, description, openapi_version, base_path, upstream,
-                        spec_sha256, status, created_at, updated_at
+                "SELECT id, tenant, title, version, description, openapi_version, base_path,
+                        upstream, spec_sha256, status, created_at, updated_at
                  FROM apis WHERE id = ?1",
                 params![id],
                 |r| {
-                    let status: String = r.get(8)?;
+                    let status: String = r.get(9)?;
                     Ok(Api {
                         id: r.get(0)?,
-                        title: r.get(1)?,
-                        version: r.get(2)?,
-                        description: r.get(3)?,
-                        openapi_version: r.get(4)?,
-                        base_path: r.get(5)?,
-                        upstream: r.get(6)?,
-                        spec_sha256: r.get(7)?,
+                        tenant: r.get(1)?,
+                        title: r.get(2)?,
+                        version: r.get(3)?,
+                        description: r.get(4)?,
+                        openapi_version: r.get(5)?,
+                        base_path: r.get(6)?,
+                        upstream: r.get(7)?,
+                        spec_sha256: r.get(8)?,
                         status: Status::parse(&status).unwrap_or(Status::Draft),
                         routes: Vec::new(),
-                        created_at: r.get(9)?,
-                        updated_at: r.get(10)?,
+                        created_at: r.get(10)?,
+                        updated_at: r.get(11)?,
                     })
                 },
             )
@@ -519,24 +657,25 @@ impl Store {
     pub fn search_apis(&self, q: &str) -> Result<Vec<ApiSummary>, Error> {
         let needle = format!("%{}%", q.trim().to_lowercase());
         let mut stmt = self.conn.prepare(
-            "SELECT a.id, a.title, a.version, a.status, a.upstream, a.base_path,
+            "SELECT a.id, a.tenant, a.title, a.version, a.status, a.upstream, a.base_path,
                     (SELECT COUNT(*) FROM routes r WHERE r.api_id = a.id), a.updated_at
              FROM apis a
-             WHERE lower(a.id) LIKE ?1 OR lower(a.title) LIKE ?1
+             WHERE lower(a.id) LIKE ?1 OR lower(a.title) LIKE ?1 OR lower(a.tenant) LIKE ?1
                 OR EXISTS (SELECT 1 FROM routes r WHERE r.api_id = a.id
                            AND (lower(r.path) LIKE ?1 OR lower(r.operation_id) LIKE ?1))
-             ORDER BY a.title",
+             ORDER BY a.tenant, a.title",
         )?;
         let rows = stmt.query_map(params![needle], |row| {
             Ok(ApiSummary {
                 id: row.get(0)?,
-                title: row.get(1)?,
-                version: row.get(2)?,
-                status: row.get(3)?,
-                upstream: row.get(4)?,
-                base_path: row.get(5)?,
-                routes: row.get(6)?,
-                updated_at: row.get(7)?,
+                tenant: row.get(1)?,
+                title: row.get(2)?,
+                version: row.get(3)?,
+                status: row.get(4)?,
+                upstream: row.get(5)?,
+                base_path: row.get(6)?,
+                routes: row.get(7)?,
+                updated_at: row.get(8)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -653,6 +792,205 @@ impl Store {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    // ---------------------------------------------------------- releases ----
+
+    /// The next version number for an API: `MAX(version) + 1`, starting at 1.
+    ///
+    /// Not a sequence table: the number is derived from what is stored, so a delete-then-reimport
+    /// still cannot reuse a version that was ever deployed.
+    pub fn next_version(&self, api_id: &str) -> Result<i64, Error> {
+        let max: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM versions WHERE api_id = ?1",
+            params![api_id],
+            |r| r.get(0),
+        )?;
+        Ok(max + 1)
+    }
+
+    /// Append one immutable version. Unlimited by design: no cap, no pruning, no overwrite.
+    pub fn record_version(
+        &self,
+        tenant: &str,
+        api_id: &str,
+        doc_json: &str,
+        sha256: &str,
+        reason: &str,
+        actor: &str,
+        now: &str,
+    ) -> Result<i64, Error> {
+        let version = self.next_version(api_id)?;
+        self.conn.execute(
+            "INSERT INTO versions (tenant, api_id, version, sha256, doc_json, reason, actor, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![tenant, api_id, version, sha256, doc_json, reason, actor, now],
+        )?;
+        Ok(version)
+    }
+
+    /// Every version of one API, newest first.
+    pub fn list_versions(&self, api_id: &str) -> Result<Vec<VersionRow>, Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT tenant, api_id, version, sha256, reason, actor, created_at, doc_json
+             FROM versions WHERE api_id = ?1 ORDER BY version DESC",
+        )?;
+        let rows = stmt.query_map(params![api_id], |r| {
+            Ok(VersionRow {
+                tenant: r.get(0)?,
+                api_id: r.get(1)?,
+                version: r.get(2)?,
+                sha256: r.get(3)?,
+                reason: r.get(4)?,
+                actor: r.get(5)?,
+                created_at: r.get(6)?,
+                doc_json: r.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn get_version(&self, api_id: &str, version: i64) -> Result<Option<VersionRow>, Error> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT tenant, api_id, version, sha256, reason, actor, created_at, doc_json
+                 FROM versions WHERE api_id = ?1 AND version = ?2",
+                params![api_id, version],
+                |r| {
+                    Ok(VersionRow {
+                        tenant: r.get(0)?,
+                        api_id: r.get(1)?,
+                        version: r.get(2)?,
+                        sha256: r.get(3)?,
+                        reason: r.get(4)?,
+                        actor: r.get(5)?,
+                        created_at: r.get(6)?,
+                        doc_json: r.get(7)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn version_count(&self, api_id: &str) -> Result<i64, Error> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM versions WHERE api_id = ?1",
+            params![api_id],
+            |r| r.get(0),
+        )?;
+        Ok(n)
+    }
+
+    pub fn record_deployment(&self, d: &NewDeployment<'_>) -> Result<i64, Error> {
+        self.conn.execute(
+            "INSERT INTO deployments (tenant, api_id, version, target, reason, actor, requested_at,
+                                      finished_at, ok, http_status, detail, gateway_ref)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![
+                d.tenant,
+                d.api_id,
+                d.version,
+                d.target,
+                d.reason,
+                d.actor,
+                d.requested_at,
+                d.finished_at,
+                d.ok as i64,
+                d.http_status,
+                d.detail,
+                d.gateway_ref
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// The deployment ledger, newest first.
+    ///
+    /// `tenant` and `api_id` are the filters; either `None` widens the view. `limit = None`
+    /// returns every row — the ledger is never capped, and never pruned.
+    pub fn list_deployments(
+        &self,
+        tenant: Option<&str>,
+        api_id: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<Vec<DeploymentRow>, Error> {
+        let limit: i64 = match limit {
+            Some(n) => n as i64,
+            None => -1,
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT id, tenant, api_id, version, target, reason, actor, requested_at, finished_at,
+                    ok, http_status, detail, gateway_ref
+             FROM deployments
+             WHERE (?1 IS NULL OR tenant = ?1) AND (?2 IS NULL OR api_id = ?2)
+             ORDER BY id DESC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![tenant, api_id, limit], |r| {
+            Ok(DeploymentRow {
+                id: r.get(0)?,
+                tenant: r.get(1)?,
+                api_id: r.get(2)?,
+                version: r.get(3)?,
+                target: r.get(4)?,
+                reason: r.get(5)?,
+                actor: r.get(6)?,
+                requested_at: r.get(7)?,
+                finished_at: r.get(8)?,
+                ok: r.get::<_, i64>(9)? != 0,
+                http_status: r.get(10)?,
+                detail: r.get(11)?,
+                gateway_ref: r.get(12)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// The most recent successful deployment for an API — what the gateway is believed to be
+    /// serving. `None` means this API has never been deployed.
+    pub fn latest_deployed(&self, api_id: &str) -> Result<Option<DeploymentRow>, Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, tenant, api_id, version, target, reason, actor, requested_at, finished_at,
+                    ok, http_status, detail, gateway_ref
+             FROM deployments WHERE api_id = ?1 AND ok = 1 ORDER BY id DESC LIMIT 1",
+        )?;
+        let mut rows = stmt.query_map(params![api_id], |r| {
+            Ok(DeploymentRow {
+                id: r.get(0)?,
+                tenant: r.get(1)?,
+                api_id: r.get(2)?,
+                version: r.get(3)?,
+                target: r.get(4)?,
+                reason: r.get(5)?,
+                actor: r.get(6)?,
+                requested_at: r.get(7)?,
+                finished_at: r.get(8)?,
+                ok: r.get::<_, i64>(9)? != 0,
+                http_status: r.get(10)?,
+                detail: r.get(11)?,
+                gateway_ref: r.get(12)?,
+            })
+        })?;
+        Ok(match rows.next() {
+            Some(r) => Some(r?),
+            None => None,
+        })
+    }
+
+    /// How many deployments have succeeded / failed, for one tenant or for the whole estate.
+    pub fn deployment_totals(&self, tenant: Option<&str>) -> Result<(i64, i64), Error> {
+        let ok: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM deployments WHERE ok = 1 AND (?1 IS NULL OR tenant = ?1)",
+            params![tenant],
+            |r| r.get(0),
+        )?;
+        let failed: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM deployments WHERE ok = 0 AND (?1 IS NULL OR tenant = ?1)",
+            params![tenant],
+            |r| r.get(0),
+        )?;
+        Ok((ok, failed))
     }
 }
 

@@ -21,6 +21,7 @@ pub mod otel;
 pub mod playground;
 pub mod pq;
 pub mod portal;
+pub mod release;
 pub mod store;
 
 pub use model::{Api, AuditEvent, Consumer, Method, Mock, Param, ParamLocation, Policies, Preset, Quota, RateLimit, Route, Status};
@@ -28,7 +29,8 @@ pub use openapi::{export_document, export_yaml, import_document, check_api, rout
 pub use playground::{simulate, simulate_with, SimResult};
 pub use portal::reference_markdown;
 pub use pq::{PqIdentity, Sealed};
-pub use store::{ApiSummary, Stats, Store};
+pub use release::{check_reason, diff_documents, document_text, release_document, sha256_hex, DeployOutcome, Target};
+pub use store::{ApiSummary, DeploymentRow, NewDeployment, Stats, Store, VersionRow};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

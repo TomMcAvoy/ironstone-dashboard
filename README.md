@@ -17,7 +17,15 @@ Port **8096** sits in the project dev-server range (8081–8099); 8080 belongs t
 gateway on the shared host and 8095 to the `scottish-mathematics` site.
 
 ```sh
-cargo test --workspace     # 27 tests
+cargo test --workspace     # 46 tests
+```
+
+```sh
+# deployments: where the provisioning document goes (default: a directory)
+IRONSTONE_DEPLOY_DIR=data/deploy cargo run -p dashboard-api -- --db data/dashboard.db
+# or POST it to the gateway admin API (tenant rides as ?tenant_id= and a header)
+IRONSTONE_GATEWAY_DEPLOY_URL=http://127.0.0.1:8080/api/admin/provisioning/documents \
+IRONSTONE_GATEWAY_ADMIN_TOKEN=... cargo run -p dashboard-api -- --db data/dashboard.db
 ```
 
 ## What is in here
@@ -56,6 +64,13 @@ cargo test --workspace     # 27 tests
   **426** without an envelope; `/pq` shows and rotates the identity.
 - **OpenTelemetry** — `traceparent` in and out, low-cardinality span names, no PII, OTLP/HTTP
   JSON export to `OTEL_EXPORTER_OTLP_ENDPOINT` (unset = no-op) — destination **ironstone-forge**.
+- **Versions and deployment** — deploy an API to the gateway **with a required reason**. Every
+  deployment records a new immutable version (v1, v2, … — never reused, no cap), its SHA-256,
+  who and why; the ledger (`/deployments`) keeps successes *and* failures, `versions` shows the
+  diff against the previous version, and rolling back records a new version with the older
+  document (the history stays linear). `Deploy all published` deploys a batch, one result per
+  API. Each deploy is namespaced by **tenant**: `<tenant>/<api_id>/v<n>.json` on the file target,
+  `?tenant_id=<tenant>` plus an `X-Ironstone-Tenant` header on HTTP.
 - **Health** — `/health` JSON.
 
 ## Where the ideas come from
@@ -74,9 +89,14 @@ The short version:
   cannot drift from what the gateway serves; the export *is* the gateway's provisioning
   document; the spec's SHA-256 is recorded on the API; and the whole thing is one Rust
   binary whose HTML is rendered on the server.
-- **Not yet built** (see the roadmap): analytics storage and charts, RBAC/SSO login on the
-  dashboard itself, environments and promote, GraphQL/asyncAPI, policy templates and
-  quotas, cache/circuit-breaker configuration, alerting, and the designer canvas.
+- **Not yet built** (see the roadmap): analytics charts and time windows (the `calls` table is
+  recorded, only the readout is thin), RBAC/SSO login on the dashboard itself, environments and
+  promote, GraphQL/asyncAPI, subscription-level plans and tiers, cache TTL and
+  circuit-breaker/timeout configuration, alerting, and the designer canvas.
+- **Authorization model** — the gateway's verbs and the dashboard's release path are mapped to
+  an OpenFGA model and a Cedar policy set in
+  [`ironstone-gateway-core/plans/authz`](../../ironstone-gateway-core/plans/authz/README.md);
+  neither engine is called by this console yet.
 
 ## Honest limits
 
@@ -89,8 +109,17 @@ The short version:
   and prints the trace of the decision; it makes no upstream call.
 - **No `$ref` resolution across documents and no Swagger 2.0 conversion** — the importer
   refuses them by name rather than guessing.
-- `analytics` (request counts, latency) is not stored yet.
-- The dashboard writes a SQLite file; the gateway's own persistence is not wired to it yet.
+- **A deployment writes the document; it does not prove the gateway loaded it.** The file target
+  writes `<tenant>/<api_id>/v<n>.json`, moves `current.json` onto it and appends a line to
+  `history.jsonl`; the HTTP target POSTs to the configured URL and records the status and body.
+  What the gateway then does with the document — its provisioning loader for the dashboard's
+  shape — is still to be wired on the gateway side.
+- **API ids are globally unique, not per-tenant.** A tenant is recorded on every API, version
+  and deployment and the deploy path is namespaced by it, but `apis.id` is still the primary
+  key; two tenants needing the same name must qualify the id (`acme-pets`, `globex-pets`).
+- **The deploy target is plain `http://` only.** TLS terminates in front of the gateway admin
+  API; an `https://` target is refused by name rather than silently downgraded.
+- `analytics` records request counts and status; latency is not captured.
 
 ## Licence
 

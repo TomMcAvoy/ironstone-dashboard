@@ -24,7 +24,10 @@ use dashboard_core::PqIdentity;
 use axum::{Json, Router};
 use dashboard_core::model::{Method, Mock, Policies, Preset, Quota, RateLimit, Status};
 use dashboard_core::{otel, simulate_with};
-use dashboard_core::{export_document, export_yaml, import_document, route_matches, Store};
+use dashboard_core::{
+    check_reason, diff_documents, document_text, export_document, export_yaml, import_document,
+    sha256_hex, DeployOutcome, NewDeployment, Store, Target,
+};
 use maud::{html, Html as MaudHtml, DOCTYPE};
 use serde::Deserialize;
 
@@ -32,6 +35,8 @@ pub static SPAN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 pub struct AppState {
     pub store: Mutex<Store>,
+    /// Where a deployment goes: the gateway's provisioning directory, or its admin API.
+    pub target: Target,
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -53,6 +58,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/apis/{id}/subscribers", post(subscribe))
         .route("/apis/{id}/delete", post(delete_api))
         .route("/apis/{id}/clone", post(clone_api))
+        .route("/apis/{id}/deploy", post(deploy_api))
+        .route("/apis/{id}/rollback", post(rollback_api))
+        .route("/apis/{id}/versions", get(versions_page))
+        .route("/apis/{id}/versions/{n}", get(version_page))
+        .route("/deployments", get(deployments_page))
+        .route("/deploy-all", post(deploy_all))
         .route("/consumers", get(consumers_page).post(create_consumer))
         .route("/consumers/{id}/revoke", post(revoke_consumer))
         .route("/audit", get(audit_page))
@@ -281,6 +292,7 @@ fn page(title: &str, body: MaudHtml) -> String {
                         a href="/" { "Overview" }
                         a href="/apis" { "APIs" }
                         a href="/apis/import" { "Import" }
+                        a href="/deployments" { "Deployments" }
                         a href="/consumers" { "Consumers" }
                         a href="/try" { "Playground" }
                         a href="/analytics" { "Analytics" }
@@ -376,10 +388,11 @@ async fn apis_list(State(st): State<Arc<AppState>>) -> Result<Html<String>, AppE
             p .empty { "No APIs yet." }
         } @else {
             table {
-                thead { tr { th { "API" } th { "Id" } th { "Version" } th { "Status" } th { "Routes" } th { "Base path" } th { "Upstream" } th { "Updated" } } }
+                thead { tr { th { "Tenant" } th { "API" } th { "Id" } th { "Version" } th { "Status" } th { "Routes" } th { "Base path" } th { "Upstream" } th { "Updated" } } }
                 tbody {
                     @for a in &apis {
                         tr {
+                            td .mono { (a.tenant) }
                             td { a href={ "/apis/" (a.id) } { (a.title) } }
                             td .mono { (a.id) }
                             td { (a.version) }
@@ -414,6 +427,12 @@ async fn import_form() -> Html<String> {
                     input id="upstream" name="upstream" type="text" placeholder="https://pets.internal";
                 }
             }
+            div .grid2 {
+                div {
+                    label for="tenant" { "Tenant (optional — default when blank)" }
+                    input id="tenant" name="tenant" type="text" placeholder="default";
+                }
+            }
             button .btn type="submit" { "Validate and save" }
         }
         p .hint { "The import refuses a spec that disagrees with itself: an undeclared path parameter, a path parameter that is not required: true, or a duplicate operationId." }
@@ -428,6 +447,8 @@ struct ImportForm {
     id: Option<String>,
     #[serde(default)]
     upstream: Option<String>,
+    #[serde(default)]
+    tenant: Option<String>,
 }
 
 async fn import_submit(
@@ -436,14 +457,26 @@ async fn import_submit(
 ) -> Result<Response, AppError> {
     let now = dashboard_core::now_rfc3339();
     let upstream = form.upstream.unwrap_or_default();
+    let tenant = form
+        .tenant
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| dashboard_core::model::DEFAULT_TENANT.to_string());
     match import_document(&form.spec, form.id.as_deref(), &upstream, &now) {
-        Ok(outcome) => {
+        Ok(mut outcome) => {
+            outcome.api.tenant = tenant.clone();
             let id = outcome.api.id.clone();
             let warnings = outcome.report.warnings.clone();
             {
                 let mut store = st.store.lock().unwrap();
                 store.save(&outcome, &form.spec)?;
-                store.audit(&now, "dashboard", "api.import", &id, &format!("{} routes", outcome.report.operations))?;
+                store.audit(
+                    &now,
+                    "dashboard",
+                    "api.import",
+                    &id,
+                    &format!("{} routes in tenant {tenant}", outcome.report.operations),
+                )?;
             }
             if warnings.is_empty() {
                 Ok(Redirect::to(&format!("/apis/{id}")).into_response())
@@ -474,6 +507,10 @@ async fn import_submit(
 struct WarningsQuery {
     #[serde(default)]
     warnings: Option<usize>,
+    #[serde(default)]
+    deployed: Option<i64>,
+    #[serde(default)]
+    ok: Option<u8>,
 }
 
 async fn api_detail(
@@ -481,9 +518,14 @@ async fn api_detail(
     AxumPath(id): AxumPath<String>,
     Query(q): Query<WarningsQuery>,
 ) -> Result<Response, AppError> {
-    let api = {
+    let (api, deployed, next_version, version_count) = {
         let store = st.store.lock().unwrap();
-        store.get(&id)?
+        (
+            store.get(&id)?,
+            store.latest_deployed(&id)?,
+            store.next_version(&id)?,
+            store.version_count(&id)?,
+        )
     };
     let Some(api) = api else {
         return Ok(not_found(&format!("no API with id '{id}'")));
@@ -494,7 +536,7 @@ async fn api_detail(
             div {
                 h1 { (api.title) }
                 p .meta {
-                    span .mono { (api.id) } " · v" (api.version) " · OpenAPI " (api.openapi_version) " · base path " span .mono { (api.base_path) }
+                    "tenant " span .mono { (api.tenant) } " · " span .mono { (api.id) } " · v" (api.version) " · OpenAPI " (api.openapi_version) " · base path " span .mono { (api.base_path) }
                 }
             }
             div .right {
@@ -512,6 +554,13 @@ async fn api_detail(
         }
         @if let Some(n) = q.warnings.filter(|n| *n > 0) {
             div .warn { "Imported with " (n) " warning(s) — missing operationId values are synthesised; see the table." }
+        }
+        @if let Some(v) = q.deployed {
+            @if q.ok == Some(1) {
+                div .good { "Deployed v" (v) " to " span .mono { (st.target.describe()) } " — see " a href="/deployments" { "the ledger" } "." }
+            } @else {
+                div .error { "The deployment of v" (v) " failed. " a href="/deployments" { "Read the ledger" } " for what the target said." }
+            }
         }
         @if let Some(d) = &api.description {
             p .lede { (d) }
@@ -534,6 +583,33 @@ async fn api_detail(
                 a .btn.ghost href={ "/apis/" (api.id) "/spec" } { "Original spec" }
             }
             p .hint { "Spec SHA-256 " span .mono { (api.spec_sha256) } " — the routes below came from this document." }
+        }
+        div .panel {
+            h2 { "Deployment" }
+            @match &deployed {
+                Some(d) => {
+                    p {
+                        "The gateway is serving " span .mono { "v" (d.version) }
+                        " — deployed " span .mono { (d.finished_at) }
+                        " to " span .mono { (d.target) }
+                        @if let Some(r) = &d.gateway_ref { " · ref " span .mono { (r) } }
+                    }
+                }
+                None => {
+                    p .empty { "Never deployed to the gateway." }
+                }
+            }
+            form class="inline" method="post" action={ "/apis/" (api.id) "/deploy" } {
+                input type="text" name="reason" placeholder="why — at least 8 characters";
+                button .btn type="submit" { "Deploy v" (next_version) " to the gateway" }
+            }
+            p .hint {
+                "Each deployment records a new immutable version with its SHA-256 and the reason given; "
+                "there is no cap on versions or on deployments. Target: " span .mono { (st.target.describe()) }
+            }
+            p {
+                a .btn.ghost href={ "/apis/" (api.id) "/versions" } { "Versions (" (version_count) ")" }
+            }
         }
         div .panel {
             h2 { "Apply a policy preset to every route" }
@@ -1479,6 +1555,10 @@ textarea{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.82rem}
 .panel{border:1px solid var(--line);border-radius:10px;padding:1rem 1.2rem;margin:1rem 0;background:var(--paper)}
 .error{border:1px solid var(--red);border-radius:10px;padding:.8rem 1rem;background:#fbeeec;color:var(--red)}
 .warn{border:1px solid var(--amber);border-radius:10px;padding:.6rem .9rem;background:#fdf3dc;color:var(--amber);margin:.6rem 0}
+.good{border:1px solid var(--green);border-radius:10px;padding:.6rem .9rem;background:#eaf6ef;color:var(--green);margin:.6rem 0}
+.good .mono,.bad .mono{color:inherit}
+.bad{color:var(--red)}
+pre.diff{background:var(--paper);border:1px solid var(--line);border-radius:10px;padding:.8rem 1rem;overflow-x:auto;font-size:.86rem;line-height:1.45}
 .ok{border-left:4px solid var(--green);padding-left:.6rem}
 .empty{color:var(--muted);font-style:italic}
 .foot{border-top:1px solid var(--line);padding:1rem 1.25rem;color:var(--muted);font-size:.82rem}
@@ -1489,13 +1569,494 @@ textarea{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.82rem}
 @media(max-width:760px){.inline{flex-direction:column;align-items:stretch}.grid2{grid-template-columns:1fr}.row{flex-direction:column}}
 "#;
 
+// -------------------------------------------------------------- releases ----
+
+/// A refusal with a reason, as a 400 — a missing deployment reason is the caller's mistake, not
+/// the server's.
+fn refused(title: &str, msg: &str, back: &str) -> Response {
+    let body = html! {
+        h1 { (title) }
+        div .error { p { (msg) } }
+        p { a .btn href=(back) { "Back" } }
+    };
+    (StatusCode::BAD_REQUEST, Html(page(title, body))).into_response()
+}
+
+/// Stamp the release block onto a document and render it to the exact text that is hashed and
+/// delivered.
+fn stamp_release(mut doc: serde_json::Value, version: i64, reason: &str) -> String {
+    if let Some(o) = doc.as_object_mut() {
+        o.insert(
+            "release".to_string(),
+            serde_json::json!({ "version": version, "reason": reason }),
+        );
+    }
+    document_text(&doc)
+}
+
+/// Record a new immutable version and deliver it. `None` when the API does not exist.
+///
+/// The store mutex is held only around the database work — never across the delivery, which may
+/// be a network call to the gateway admin API. That is what lets a deploy of many APIs run
+/// without blocking every other page.
+fn deliver(
+    st: &Arc<AppState>,
+    api_id: &str,
+    doc: serde_json::Value,
+    reason: &str,
+    actor: &str,
+) -> Result<Option<(i64, DeployOutcome)>, AppError> {
+    let (tenant, version, text) = {
+        let store = st.store.lock().unwrap();
+        let Some(api) = store.get(api_id)? else {
+            return Ok(None);
+        };
+        let tenant = api.tenant.clone();
+        let version = store.next_version(api_id)?;
+        let text = stamp_release(doc, version, reason);
+        let sha = sha256_hex(&text);
+        let now = dashboard_core::now_rfc3339();
+        store.record_version(&tenant, api_id, &text, &sha, reason, actor, &now)?;
+        store.audit(
+            &now,
+            actor,
+            "api.version",
+            api_id,
+            &format!("v{version} {tenant} — {reason}"),
+        )?;
+        (tenant, version, text)
+    };
+    let requested_at = dashboard_core::now_rfc3339();
+    let outcome = st.target.deploy(&tenant, api_id, version, reason, &text);
+    let finished_at = dashboard_core::now_rfc3339();
+    {
+        let store = st.store.lock().unwrap();
+        store.record_deployment(&NewDeployment {
+            tenant: &tenant,
+            api_id,
+            version,
+            target: &st.target.describe(),
+            reason,
+            actor,
+            requested_at: &requested_at,
+            finished_at: &finished_at,
+            ok: outcome.ok,
+            http_status: outcome.http_status.map(|c| c as i64),
+            detail: &outcome.detail,
+            gateway_ref: outcome.gateway_ref.as_deref(),
+        })?;
+        store.audit(
+            &finished_at,
+            actor,
+            if outcome.ok {
+                "api.deployed"
+            } else {
+                "api.deploy_failed"
+            },
+            api_id,
+            &format!("v{version} to {} — {}", st.target.describe(), outcome.detail),
+        )?;
+    }
+    Ok(Some((version, outcome)))
+}
+
+#[derive(Deserialize)]
+struct DeployForm {
+    reason: String,
+}
+
+async fn deploy_api(
+    State(st): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Form(form): Form<DeployForm>,
+) -> Result<Response, AppError> {
+    let back = format!("/apis/{id}");
+    let reason = match check_reason(&form.reason) {
+        Ok(r) => r,
+        Err(e) => return Ok(refused("Deployment refused", &e, &back)),
+    };
+    let doc = {
+        let store = st.store.lock().unwrap();
+        match store.get(&id)? {
+            Some(api) => export_document(&api),
+            None => return Ok(not_found(&format!("no API with id '{id}'"))),
+        }
+    };
+    match deliver(&st, &id, doc, &reason, "dashboard")? {
+        None => Ok(not_found(&format!("no API with id '{id}'"))),
+        Some((v, out)) => Ok(Redirect::to(&format!(
+            "/apis/{id}?deployed={v}&ok={}",
+            if out.ok { 1 } else { 0 }
+        ))
+        .into_response()),
+    }
+}
+
+#[derive(Deserialize)]
+struct RollbackForm {
+    version: i64,
+    reason: String,
+}
+
+/// Roll back by deploying an older version's document as a *new* version. Nothing is rewritten:
+/// the history is linear, and "what was live" stays answerable.
+async fn rollback_api(
+    State(st): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Form(form): Form<RollbackForm>,
+) -> Result<Response, AppError> {
+    let back = format!("/apis/{id}/versions");
+    let reason = match check_reason(&form.reason) {
+        Ok(r) => r,
+        Err(e) => return Ok(refused("Rollback refused", &e, &back)),
+    };
+    let old = {
+        let store = st.store.lock().unwrap();
+        store.get_version(&id, form.version)?
+    };
+    let Some(old) = old else {
+        return Ok(not_found(&format!(
+            "no version v{} of '{id}'",
+            form.version
+        )));
+    };
+    let doc: serde_json::Value =
+        serde_json::from_str(&old.doc_json).unwrap_or_else(|_| serde_json::json!({}));
+    let why = format!("rollback to v{}: {}", form.version, reason);
+    match deliver(&st, &id, doc, &why, "dashboard")? {
+        None => Ok(not_found(&format!("no API with id '{id}'"))),
+        Some((v, out)) => Ok(Redirect::to(&format!(
+            "/apis/{id}?deployed={v}&ok={}",
+            if out.ok { 1 } else { 0 }
+        ))
+        .into_response()),
+    }
+}
+
+#[derive(Deserialize)]
+struct DeployAllForm {
+    reason: String,
+    #[serde(default)]
+    tenant: Option<String>,
+}
+
+/// Deploy every published API with one reason. Sequential on purpose: an operator who picks this
+/// wants a per-API result they can read, not a fan-out they cannot trace.
+async fn deploy_all(
+    State(st): State<Arc<AppState>>,
+    Form(form): Form<DeployAllForm>,
+) -> Result<Response, AppError> {
+    let reason = match check_reason(&form.reason) {
+        Ok(r) => r,
+        Err(e) => return Ok(refused("Deployment refused", &e, "/deployments")),
+    };
+    let tenant_filter = form.tenant.clone().filter(|t| !t.trim().is_empty());
+    let ids: Vec<(String, String)> = {
+        let store = st.store.lock().unwrap();
+        store
+            .list()?
+            .into_iter()
+            .filter(|a| a.status == "published")
+            .filter(|a| {
+                tenant_filter
+                    .as_deref()
+                    .map_or(true, |t| a.tenant == t.trim())
+            })
+            .map(|a| (a.tenant, a.id))
+            .collect()
+    };
+    let mut rows: Vec<(String, String, i64, bool, String)> = Vec::new();
+    for (tenant, id) in &ids {
+        let doc = {
+            let store = st.store.lock().unwrap();
+            store.get(id)?.map(|a| export_document(&a))
+        };
+        let Some(doc) = doc else { continue };
+        if let Some((v, out)) = deliver(&st, id, doc, &reason, "dashboard")? {
+            rows.push((tenant.clone(), id.clone(), v, out.ok, out.detail));
+        }
+    }
+    let ok = rows.iter().filter(|r| r.3).count();
+    let failed = rows.len() - ok;
+    let body = html! {
+        p .crumb { a href="/deployments" { "Deployments" } " / deployment run" }
+        h1 { "Deployment run" }
+        p .meta {
+            @if let Some(t) = &tenant_filter { "tenant " span .mono { (t) } " · " }
+            (rows.len()) " published APIs · " span .good { (ok) " deployed" }
+            " · " span .bad { (failed) " failed" }
+            " · reason " span .mono { (reason) }
+        }
+        @if rows.is_empty() {
+            p .empty { "No published APIs to deploy. Publish an API first, then deploy." }
+        } @else {
+            table {
+                thead { tr { th { "Tenant" } th { "API" } th { "Version" } th { "Result" } th { "Detail" } } }
+                tbody {
+                    @for (tenant, id, v, ok, detail) in &rows {
+                        tr {
+                            td .mono { (tenant) }
+                            td { a href={ "/apis/" (id) } { (id) } }
+                            td .num { "v" (v) }
+                            td {
+                                @if *ok {
+                                    span .badge.published { "deployed" }
+                                } @else {
+                                    span .badge.draft { "failed" }
+                                }
+                            }
+                            td .mono { (detail) }
+                        }
+                    }
+                }
+            }
+        }
+        p { a .btn.ghost href="/deployments" { "Deployment ledger" } }
+    };
+    Ok(Html(page("Deployment run", body)).into_response())
+}
+
+async fn versions_page(
+    State(st): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Response, AppError> {
+    let (api, versions, deployed) = {
+        let store = st.store.lock().unwrap();
+        (store.get(&id)?, store.list_versions(&id)?, store.latest_deployed(&id)?)
+    };
+    let Some(api) = api else {
+        return Ok(not_found(&format!("no API with id '{id}'")));
+    };
+    let live = deployed.as_ref().map(|d| d.version);
+    let body = html! {
+        p .crumb { a href="/apis" { "APIs" } " / " a href={ "/apis/" (api.id) } { (api.title) } " / versions" }
+        div .row {
+            div {
+                h1 { "Versions of " (api.title) }
+                p .meta {
+                    span .mono { (api.id) } " · " (versions.len()) " version(s) · "
+                    @match &deployed {
+                        Some(d) => {
+                            "gateway is serving " span .mono { "v" (d.version) } " since " span .mono { (d.finished_at) }
+                        }
+                        None => { "never deployed" }
+                    }
+                }
+            }
+            a .btn.ghost href={ "/apis/" (api.id) } { "Back to the API" }
+        }
+        @if versions.is_empty() {
+            p .empty { "No deployments yet. A version is created every time the API is deployed." }
+        } @else {
+            table {
+                thead { tr { th { "Version" } th { "Reason" } th { "Actor" } th { "At" } th { "SHA-256" } th { "Live" } th { "" } } }
+                tbody {
+                    @for v in &versions {
+                        tr {
+                            td .num { "v" (v.version) }
+                            td { (v.reason) }
+                            td .mono { (v.actor) }
+                            td .mono { (v.created_at) }
+                            td .mono { (v.sha256.chars().take(12).collect::<String>()) }
+                            td {
+                                @if live == Some(v.version) {
+                                    span .badge.published { "live" }
+                                }
+                            }
+                            td { a href={ "/apis/" (api.id) "/versions/" (v.version) } { "inspect" } }
+                        }
+                    }
+                }
+            }
+        }
+        p .hint { "Every deployment is an immutable version — there is no cap, nothing is overwritten, and the version number never restarts." }
+    };
+    Ok(Html(page(&format!("{} versions", api.title), body)).into_response())
+}
+
+async fn version_page(
+    State(st): State<Arc<AppState>>,
+    AxumPath((id, n)): AxumPath<(String, i64)>,
+) -> Result<Response, AppError> {
+    let (api, this, prev) = {
+        let store = st.store.lock().unwrap();
+        (store.get(&id)?, store.get_version(&id, n)?, store.get_version(&id, n - 1)?)
+    };
+    let Some(api) = api else {
+        return Ok(not_found(&format!("no API with id '{id}'")));
+    };
+    let Some(this) = this else {
+        return Ok(not_found(&format!("no version v{n} of '{id}'")));
+    };
+    let doc = dashboard_core::release::parse_document(&this.doc_json);
+    let diff: Vec<String> = match (&prev, &doc) {
+        (Some(p), Some(new)) => match dashboard_core::release::parse_document(&p.doc_json) {
+            Some(old) => diff_documents(&old, new),
+            None => vec!["previous version is not readable".to_string()],
+        },
+        (None, _) => vec!["first version — nothing before it".to_string()],
+        _ => vec!["this version is not readable".to_string()],
+    };
+    let pretty = doc
+        .as_ref()
+        .map(dashboard_core::release::pretty)
+        .unwrap_or_else(|| this.doc_json.clone());
+    let body = html! {
+        p .crumb {
+            a href="/apis" { "APIs" } " / "
+            a href={ "/apis/" (api.id) } { (api.title) } " / "
+            a href={ "/apis/" (api.id) "/versions" } { "versions" } " / v" (this.version)
+        }
+        h1 { (api.title) " v" (this.version) }
+        p .meta {
+            "reason " span .mono { (this.reason) } " · deployed by " span .mono { (this.actor) }
+            " · " span .mono { (this.created_at) }
+        }
+        p .hint { "SHA-256 " span .mono { (this.sha256) } " — over the exact document bytes delivered." }
+        div .panel {
+            h2 { "Changes in this version" }
+            @if diff.is_empty() {
+                p .empty { "No change against v" (this.version - 1) "." }
+            } @else {
+                pre .diff {
+                    @for line in &diff {
+                        (line) "\n"
+                    }
+                }
+            }
+        }
+        div .panel {
+            h2 { "Roll back to this version" }
+            form class="inline" method="post" action={ "/apis/" (api.id) "/rollback" } {
+                input type="hidden" name="version" value=(this.version);
+                input type="text" name="reason" placeholder="why — at least 8 characters";
+                button .btn type="submit" { "Deploy v" (this.version) " again" }
+            }
+            p .hint { "Rolling back records a new version with this version's document. Nothing is rewritten and the history stays linear." }
+        }
+        div .panel {
+            h2 { "Document" }
+            pre { (pretty) }
+        }
+    };
+    Ok(Html(page(&format!("{} v{}", api.title, this.version), body)).into_response())
+}
+
+#[derive(Deserialize)]
+struct DeployQuery {
+    #[serde(default)]
+    limit: Option<u32>,
+    #[serde(default)]
+    api: Option<String>,
+    #[serde(default)]
+    tenant: Option<String>,
+}
+
+async fn deployments_page(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<DeployQuery>,
+) -> Result<Html<String>, AppError> {
+    let limit = match q.limit {
+        Some(0) => None,
+        Some(n) => Some(n),
+        None => Some(500),
+    };
+    let api_filter = q.api.clone().filter(|a| !a.trim().is_empty());
+    let tenant_filter = q.tenant.clone().filter(|t| !t.trim().is_empty());
+    let (rows, totals, published, tenants) = {
+        let store = st.store.lock().unwrap();
+        let published = store
+            .list()?
+            .into_iter()
+            .filter(|a| a.status == "published")
+            .filter(|a| tenant_filter.as_deref().map_or(true, |t| a.tenant == t))
+            .count();
+        (
+            store.list_deployments(tenant_filter.as_deref(), api_filter.as_deref(), limit)?,
+            store.deployment_totals(tenant_filter.as_deref())?,
+            published,
+            store.tenants()?,
+        )
+    };
+    let body = html! {
+        div .row {
+            div {
+                h1 { "Deployments" }
+                p .meta {
+                    @if let Some(t) = &tenant_filter { "tenant " span .mono { (t) } " · " }
+                    (totals.0) " successful · " (totals.1) " failed · target "
+                    span .mono { (st.target.describe()) }
+                }
+            }
+        }
+        div .panel {
+            h2 { "Tenant" }
+            p {
+                a .btn.ghost href="/deployments" { "All tenants" }
+                " "
+                @for t in &tenants {
+                    a .btn.ghost href={ "/deployments?tenant=" (t) } { (t) }
+                    " "
+                }
+            }
+            p .hint { "Every version and every deployment carries its tenant; the deploy target is namespaced by it." }
+        }
+        div .panel {
+            h2 { "Deploy every published API" }
+            form class="inline" method="post" action="/deploy-all" {
+                @if let Some(t) = &tenant_filter {
+                    input type="hidden" name="tenant" value=(t);
+                }
+                input type="text" name="reason" placeholder="reason for the whole run — at least 8 characters";
+                button .btn type="submit" { "Deploy all published (" (published) ")" }
+            }
+            p .hint { "Runs one deployment per published API, in order, and reports each result. Every API gets its own new version." }
+        }
+        @if rows.is_empty() {
+            p .empty { "No deployments yet. Open an API and deploy it with a reason." }
+        } @else {
+            table {
+                thead { tr { th { "When" } th { "Tenant" } th { "API" } th { "Version" } th { "Result" } th { "Reason" } th { "Target" } th { "Detail" } } }
+                tbody {
+                    @for d in &rows {
+                        tr {
+                            td .mono { (d.finished_at) }
+                            td .mono { (d.tenant) }
+                            td { a href={ "/apis/" (d.api_id) } { (d.api_id) } }
+                            td .num { a href={ "/apis/" (d.api_id) "/versions/" (d.version) } { "v" (d.version) } }
+                            td {
+                                @if d.ok {
+                                    span .badge.published { "ok" }
+                                } @else {
+                                    span .badge.draft { "failed" }
+                                }
+                            }
+                            td { (d.reason) }
+                            td .mono { (d.target) }
+                            td .mono { (d.detail.chars().take(120).collect::<String>()) }
+                        }
+                    }
+                }
+            }
+        }
+        p .hint {
+            a href="/deployments?limit=0" { "Every deployment ever recorded" }
+            " — the ledger is not capped."
+        }
+    };
+    Ok(Html(page("Deployments", body)))
+}
+
 /// Bind and serve. `artifacts` is unused today; kept in the signature so `serve()` matches the
 /// other dashboard binaries (scottish-mathematics) and a future static-asset directory is a
 /// one-line change.
 pub async fn serve(db_path: &PathBuf, addr: &str) -> Result<(), Box<dyn std::error::Error>> {
     let store = Store::open(db_path)?;
+    let target = Target::from_env();
+    eprintln!("deploy target: {}", target.describe());
     let state = Arc::new(AppState {
         store: Mutex::new(store),
+        target,
     });
     let app = router(state);
     let listener = tokio::net::TcpListener::bind(addr).await?;

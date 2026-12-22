@@ -308,9 +308,21 @@ impl Status {
     }
 }
 
+/// The tenant an API belongs to when nobody says otherwise.
+pub const DEFAULT_TENANT: &str = "default";
+
+fn default_tenant() -> String {
+    DEFAULT_TENANT.to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Api {
     pub id: String,
+    /// The tenant that owns this API. The gateway is multi-tenant (`tenant_id` on its admin
+    /// API), so the dashboard's documents, versions and deployments are namespaced by tenant:
+    /// one tenant's deployment cannot overwrite another's.
+    #[serde(default = "default_tenant")]
+    pub tenant: String,
     pub title: String,
     pub version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

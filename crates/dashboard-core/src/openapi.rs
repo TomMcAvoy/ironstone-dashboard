@@ -329,6 +329,7 @@ pub fn import_document(
     };
     let api = Api {
         id: api_id,
+        tenant: crate::model::DEFAULT_TENANT.to_string(),
         title,
         version,
         description,
@@ -350,6 +351,7 @@ pub fn export_document(api: &Api) -> Value {
     serde_json::json!({
         "api": {
             "id": api.id,
+            "tenant": api.tenant,
             "title": api.title,
             "version": api.version,
             "base_path": api.base_path,
