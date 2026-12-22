@@ -29,6 +29,7 @@ cargo test --workspace     # 27 tests
 | [`examples/petstore.yaml`](examples/petstore.yaml), [`examples/rag-api.yaml`](examples/rag-api.yaml) | Demo OpenAPI 3.x specs: the pet store, and the health-system RAG API |
 | [`docs/05-rag-health-system.md`](docs/05-rag-health-system.md) | LLM RAG for a health system **without GCP**: pgvector, self-hosted DeepSeek, gateway, Forge, Vault |
 | [`docs/06-sprint-plan.md`](docs/06-sprint-plan.md) | Six two-week sprints with exit tests — Sprint 1 under way |
+| [`docs/07-model-hosting.md`](docs/07-model-hosting.md) | Where the model runs: estate hardware measured, and the budget answer (used 2× RTX 3090 48 GB vs OVHcloud CA `l40s-90`) |
 
 ## What it does today
 
