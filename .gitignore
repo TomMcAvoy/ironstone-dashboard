@@ -1,0 +1,21 @@
+# macOS
+.DS_Store
+
+# editors
+*.swp
+*~
+.vscode/
+.idea/
+
+# Rust
+/target/
+**/*.rs.bk
+
+# derived database
+data/*.db
+data/*.db-wal
+data/*.db-shm
+
+# local secrets
+.env
+.env.*

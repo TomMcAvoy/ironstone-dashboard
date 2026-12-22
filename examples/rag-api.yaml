@@ -1,0 +1,84 @@
+openapi: 3.0.3
+info:
+  title: Ironstone RAG API
+  version: "0.1.0"
+  description: Answered questions over a health system's document corpus — hybrid retrieval, context-only generation, a citation for every claim, and an honest refusal when there is no evidence.
+servers:
+  - url: https://rag.internal/v1
+paths:
+  /query:
+    post:
+      operationId: askQuestion
+      summary: Ask a question and get a cited answer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [question]
+              properties:
+                question: { type: string }
+                filters: { type: object }
+                top_k: { type: integer }
+      responses:
+        "200": { description: answer with citations, or a refusal }
+        "401": { description: missing or invalid API key }
+        "403": { description: key not subscribed to this API }
+        "422": { description: request failed validation }
+        "426": { description: post-quantum envelope required }
+        "429": { description: rate limit or quota exceeded }
+  /search:
+    post:
+      operationId: searchDocuments
+      summary: Retrieval only — chunks and scores
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [query]
+              properties:
+                query: { type: string }
+                filters: { type: object }
+                top_k: { type: integer }
+      responses:
+        "200": { description: ranked chunks }
+        "401": { description: missing or invalid API key }
+  /documents:
+    post:
+      operationId: ingestDocument
+      summary: Register or re-ingest a document
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [document_id, source_uri]
+              properties:
+                document_id: { type: string }
+                source_uri: { type: string }
+                access_groups: { type: array, items: { type: string } }
+      responses:
+        "202": { description: accepted for ingest }
+        "401": { description: missing or invalid API key }
+  /documents/{id}:
+    get:
+      operationId: getDocument
+      summary: Document metadata and chunk index
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: the document }
+        "404": { description: no such document }
+  /healthz:
+    get:
+      operationId: health
+      summary: Liveness and readiness
+      responses:
+        "200": { description: ok }

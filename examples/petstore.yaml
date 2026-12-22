@@ -1,0 +1,47 @@
+openapi: 3.0.3
+info:
+  title: Pet Store
+  version: "1.2.0"
+  description: A small store for pets — the dashboard's demo spec.
+servers:
+  - url: https://pets.internal/v1
+paths:
+  /pets:
+    get:
+      operationId: listPets
+      summary: List pets
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer }
+      responses:
+        "200": { description: ok }
+        "400": { description: bad request }
+    post:
+      operationId: createPet
+      summary: Create a pet
+      responses:
+        "201": { description: created }
+  /pets/{id}:
+    get:
+      operationId: getPet
+      summary: One pet
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: ok }
+        "404": { description: not found }
+    delete:
+      operationId: deletePet
+      summary: Remove a pet
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "204": { description: deleted }
