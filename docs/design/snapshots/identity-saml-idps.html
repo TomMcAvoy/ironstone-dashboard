@@ -1,0 +1,145 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>SAML identity providers — Ironstone Dashboard</title><style>:root{--ink:#0f1b2d;--muted:#5b6b7f;--line:#d8dee7;--bg:#ffffff;--paper:#f6f8fb;--accent:#0e7c86;--red:#b3261e;--green:#1f7a4d;--amber:#b46a00}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:var(--ink);background:var(--bg);line-height:1.5}
+a{color:var(--accent)}
+.top{display:flex;align-items:center;justify-content:space-between;gap:1rem;padding:.8rem 1.25rem;background:var(--paper);border-bottom:1px solid var(--line)}
+.brand{font-weight:700;text-decoration:none;color:var(--ink)}
+.top nav a{margin-left:1rem;text-decoration:none}
+main{max-width:70rem;margin:0 auto;padding:1.5rem 1.25rem 3rem}
+h1{font-size:1.6rem;margin:.4rem 0 .6rem}
+h2{font-size:1.1rem;margin:1.4rem 0 .5rem}
+.lede{color:var(--muted);margin-top:0}
+.meta,.hint,.crumb{color:var(--muted);font-size:.88rem}
+.row{display:flex;align-items:flex-start;justify-content:space-between;gap:1rem}
+.right{display:flex;align-items:center;gap:.6rem}
+.cards{display:flex;gap:1rem;margin:1rem 0}
+.card{border:1px solid var(--line);border-radius:10px;padding:.8rem 1.2rem;background:var(--paper);min-width:8rem}
+.card .num{display:block;font-size:1.8rem;font-weight:700}
+.card .label{color:var(--muted);font-size:.85rem;text-transform:uppercase;letter-spacing:.08em}
+.actions{margin:1rem 0}
+.btn{display:inline-block;padding:.5rem .95rem;border-radius:8px;border:0;background:var(--accent);color:#fff;text-decoration:none;font-size:.95rem;cursor:pointer}
+.btn.ghost{background:transparent;color:var(--accent);border:1px solid var(--accent)}
+table{border-collapse:collapse;width:100%;margin:.6rem 0}
+th,td{text-align:left;padding:.45rem .55rem;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:.8rem;text-transform:uppercase;letter-spacing:.04em;color:var(--muted)}
+td.num{text-align:right}
+.mono{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.86rem}
+.badge{display:inline-block;padding:.1rem .5rem;border-radius:999px;font-size:.78rem;border:1px solid var(--line);background:var(--paper)}
+.badge.published{color:var(--green);border-color:var(--green)}
+.badge.draft{color:var(--amber);border-color:var(--amber)}
+.method{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.8rem;font-weight:700;padding:.1rem .4rem;border-radius:5px;background:var(--paper);border:1px solid var(--line)}
+.method.GET{color:var(--green)}
+.method.POST{color:var(--accent)}
+.method.DELETE{color:var(--red)}
+.policy-row td{background:var(--paper)}
+details summary{cursor:pointer;font-size:.88rem;color:var(--accent)}
+.policies{display:flex;flex-wrap:wrap;gap:.8rem;align-items:center;margin:.5rem 0}
+.policies label{font-size:.88rem}
+.policies .num input{width:4.5rem}
+form label{display:block;font-size:.88rem;margin:.4rem 0 .2rem}
+input[type=text],select,textarea{width:100%;padding:.5rem .6rem;border:1px solid var(--line);border-radius:6px;font-size:.95rem;font-family:inherit}
+textarea{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.82rem}
+.inline{display:flex;gap:.5rem;align-items:center}
+.inline input[type=text]{flex:1}
+.inline select{width:auto}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:1rem}
+.panel{border:1px solid var(--line);border-radius:10px;padding:1rem 1.2rem;margin:1rem 0;background:var(--paper)}
+.error{border:1px solid var(--red);border-radius:10px;padding:.8rem 1rem;background:#fbeeec;color:var(--red)}
+.warn{border:1px solid var(--amber);border-radius:10px;padding:.6rem .9rem;background:#fdf3dc;color:var(--amber);margin:.6rem 0}
+.good{border:1px solid var(--green);border-radius:10px;padding:.6rem .9rem;background:#eaf6ef;color:var(--green);margin:.6rem 0}
+.good .mono,.bad .mono{color:inherit}
+.bad{color:var(--red)}
+pre.diff{background:var(--paper);border:1px solid var(--line);border-radius:10px;padding:.8rem 1rem;overflow-x:auto;font-size:.86rem;line-height:1.45}
+.ok{border-left:4px solid var(--green);padding-left:.6rem}
+.empty{color:var(--muted);font-style:italic}
+.cards.wrap{flex-wrap:wrap}
+.tabs{display:flex;flex-wrap:wrap;gap:.35rem;margin:.8rem 0 1rem;padding-bottom:.45rem;border-bottom:1px solid var(--line)}
+.tab{display:inline-flex;align-items:center;gap:.35rem;padding:.35rem .65rem;border:1px solid var(--line);border-radius:999px;text-decoration:none;color:var(--ink);background:var(--paper);font-size:.88rem}
+.tab.active{border-color:var(--accent);color:var(--accent)}
+.tab .count{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.75rem;color:var(--muted);background:var(--bg);border:1px solid var(--line);border-radius:999px;padding:0 .35rem}
+.tab.active .count{color:var(--accent);border-color:var(--accent)}
+.banner.err{border-left:3px solid var(--red);background:var(--paper);padding:.8rem 1rem;margin:1rem 0}
+.banner.err p{margin:.25rem 0}
+.tablewrap{overflow-x:auto}
+.badge.err{color:var(--red);border-color:var(--red)}
+.idwrap{overflow-wrap:anywhere;word-break:break-word}
+.foot{border-top:1px solid var(--line);padding:1rem 1.25rem;color:var(--muted);font-size:.82rem}
+.navsearch{display:inline-flex;margin-left:1rem}.navsearch input{width:15rem;padding:.3rem .5rem;font-size:.85rem}
+.status{font-size:1.05rem}.status.s200,.status.s201{color:var(--green)}.status.s401,.status.s403,.status.s404,.status.s429{color:var(--red)}
+.trace{margin:.4rem 0 0;padding-left:1.2rem;font-size:.9rem}
+.portal{background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:1rem;white-space:pre-wrap;font-size:.85rem;line-height:1.45}
+:root{--amber-ink:#8a4f00}
+a:hover{text-decoration-thickness:2px}
+.btn:hover{filter:brightness(.95)}
+.tab:hover{border-color:var(--accent)}
+a:focus-visible,.btn:focus-visible,.tab:focus-visible,.id-rail-item:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.id-shell{display:grid;grid-template-columns:minmax(0,1fr);gap:1rem}
+.id-main{min-width:0}
+.id-rail{display:none}
+.id-tabs{display:flex}
+.id-rail-cap{padding:0 .6rem .4rem;font-size:.68rem;font-weight:600;text-transform:uppercase;letter-spacing:.12em;color:var(--muted)}
+.id-rail-item{display:flex;align-items:center;justify-content:space-between;gap:.5rem;padding:.4rem .6rem;border-left:2px solid transparent;text-decoration:none;color:var(--ink);font-size:.88rem}
+.id-rail-item:hover{border-left-color:var(--accent);background:var(--paper)}
+.id-rail-item.active{border-left-color:var(--accent);color:var(--accent);font-weight:600;background:var(--paper)}
+.id-rail-count,.id-countpair{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.75rem;color:var(--muted);font-variant-numeric:tabular-nums}
+.id-rail-count{background:var(--bg);border:1px solid var(--line);border-radius:999px;padding:0 .35rem}
+.id-rail-item.active .id-rail-count{color:var(--accent);border-color:var(--accent)}
+.id-lab{font-size:.7rem;font-weight:600;text-transform:uppercase;letter-spacing:.1em;color:var(--muted)}
+.id-strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(11rem,1fr));gap:1px;background:var(--line);border:1px solid var(--line);border-radius:10px;overflow:hidden;margin:1rem 0}
+.id-card{background:var(--paper);padding:.85rem 1rem;min-width:0}
+.id-card-num{display:block;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:1.7rem;font-weight:700;line-height:1.1;font-variant-numeric:tabular-nums}
+.id-card-label{display:block;margin-top:.25rem;font-size:.68rem;font-weight:600;text-transform:uppercase;letter-spacing:.1em;color:var(--muted)}
+.id-card-sub{display:block;font-size:.75rem;color:var(--muted)}
+.id-table{min-width:38rem}
+.id-table-wide{min-width:44rem}
+.id-table-slim{min-width:0}
+.id-table th{font-size:.68rem;font-weight:600;letter-spacing:.1em;text-transform:uppercase;color:var(--muted);padding:.5rem .6rem;border-bottom:1px solid var(--line);white-space:nowrap}
+.id-table td{padding:.55rem .6rem;border-bottom:1px solid var(--line);vertical-align:top}
+.id-table th.num,.id-table td.num{text-align:right;font-variant-numeric:tabular-nums}
+.id-obj-name{display:block;color:var(--ink);font-weight:600;white-space:nowrap}
+.id-obj-id{display:block;margin-top:.15rem;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.78rem;color:var(--muted);overflow-wrap:anywhere}
+.id-id{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.8rem;color:var(--muted);overflow-wrap:anywhere}
+.id-nowrap{white-space:nowrap}
+.id-pill{display:inline-flex;align-items:center;gap:.35rem;padding:.08rem .5rem;border-radius:999px;font-size:.75rem;border:1px solid var(--line);background:var(--paper);color:var(--ink);white-space:nowrap}
+.id-pill::before{content:"";width:.42rem;height:.42rem;border-radius:50%;background:currentColor;flex:none}
+.id-pill-ok{color:var(--green);border-color:var(--green)}
+.id-pill-warn{color:var(--amber-ink);border-color:var(--amber)}
+.id-pill-bad{color:var(--red);border-color:var(--red)}
+.id-pill-off{color:var(--muted);border-color:var(--line)}
+.id-pill-proto{color:var(--muted);font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.68rem;letter-spacing:.04em}
+.id-pill-proto::before{display:none}
+.id-proto{display:inline-flex;align-items:center;gap:.3rem;flex-wrap:wrap}
+.id-proto-sep{color:var(--muted);font-family:ui-monospace,Menlo,Consolas,monospace}
+.id-sec{margin:1.4rem 0 .3rem;font-size:1.05rem}
+.id-sec-cap{margin:0 0 .4rem;font-size:.82rem;color:var(--muted)}
+.id-err{border:1px solid var(--line);border-left:3px solid var(--red);border-radius:0 10px 10px 0;background:var(--paper);padding:.9rem 1.1rem;margin:1rem 0}
+.id-err p{margin:.25rem 0}
+.id-err-title{font-weight:600;margin:0 0 .35rem}
+.id-err-msg{margin:.3rem 0;padding:.45rem .6rem;border:1px solid var(--line);border-radius:6px;background:var(--bg);overflow-wrap:anywhere}
+.id-dot{display:inline-block;width:.5rem;height:.5rem;border-radius:50%;background:var(--line);flex:none}
+.id-dot-ok{background:var(--green)}
+.id-dot-warn{background:var(--amber)}
+.id-dot-bad{background:var(--red)}
+.id-dot-off{background:transparent;border:1px solid var(--muted)}
+.id-graph{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.25fr) minmax(0,1fr);column-gap:3.2rem;row-gap:1rem;align-items:start;margin:1.2rem 0 1.4rem}
+.id-graph-col{min-width:0}
+.id-graph-cap{margin:0 0 .5rem;padding-bottom:.35rem;border-bottom:1px solid var(--line);font-size:.68rem;font-weight:600;text-transform:uppercase;letter-spacing:.1em;color:var(--muted)}
+.id-graph-sub{display:flex;align-items:center;justify-content:space-between;gap:.5rem;margin:.7rem 0 .25rem}
+.id-graph-empty{color:var(--muted);font-size:.82rem;font-style:italic;margin:.35rem 0}
+.id-node{padding:.45rem 0;border-bottom:1px solid var(--line);min-width:0}
+.id-node-top{display:flex;align-items:center;justify-content:space-between;gap:.5rem;flex-wrap:wrap}
+.id-node-name{font-weight:600;color:var(--ink)}
+.id-node-meta{display:flex;align-items:center;gap:.4rem;flex-wrap:wrap;margin-top:.15rem;font-size:.78rem;color:var(--muted)}
+.id-node-lat{margin-left:auto;font-family:ui-monospace,Menlo,Consolas,monospace;font-variant-numeric:tabular-nums}
+.id-hop{position:relative;margin:.2rem 0 .55rem;padding:.5rem .65rem;border:1px solid var(--line);border-radius:8px;background:var(--paper);min-width:0}
+.id-hop::before,.id-hop::after{content:"──▶";position:absolute;top:50%;transform:translateY(-50%);font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.7rem;color:var(--accent);white-space:nowrap}
+.id-hop::before{right:calc(100% + .15rem)}
+.id-hop::after{left:calc(100% + .15rem)}
+.id-hop-flow{display:flex;align-items:center;gap:.35rem;flex-wrap:wrap}
+.id-hop-arrow{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.75rem;color:var(--muted)}
+.id-hop-name{display:block;font-weight:600;margin-top:.25rem}
+.id-hop-meta{display:block;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.76rem;color:var(--muted);overflow-wrap:anywhere}
+@media(max-width:1240px){.top{flex-wrap:wrap;row-gap:.4rem}.top nav{order:3;display:flex;flex-wrap:wrap;gap:.1rem .75rem;width:100%}.top nav a{margin-left:0;white-space:nowrap}}
+@media(min-width:1100px){.id-shell{grid-template-columns:12rem minmax(0,1fr);gap:1.5rem}.id-rail{display:block;position:sticky;top:1rem;border-right:1px solid var(--line);padding-right:.5rem}.id-tabs{display:none}}
+@media(max-width:760px){.inline{flex-direction:column;align-items:stretch}.grid2{grid-template-columns:1fr}.row{flex-direction:column}.navsearch{display:none}.id-strip{grid-template-columns:repeat(2,minmax(0,1fr))}.id-strip-3{grid-template-columns:repeat(3,minmax(0,1fr))}.id-graph{grid-template-columns:minmax(0,1fr);column-gap:0;row-gap:.6rem}.id-hop::before,.id-hop::after{display:none}.id-table,.id-table-wide{min-width:40rem}}
+</style></head><body><header class="top"><a class="brand" href="/">Ironstone Dashboard</a><nav><a href="/">Overview</a><a href="/apis">APIs</a><a href="/apis/import">Import</a><a href="/deployments">Deployments</a><a href="/consumers">Consumers</a><a href="/identity">Identity</a><a href="/try">Playground</a><a href="/analytics">Analytics</a><a href="/pq">PQ</a><a href="/authz">Authz</a><a href="/audit">Audit</a></nav><form class="navsearch" method="get" action="/search"><input type="search" name="q" placeholder="Search APIs and routes"></form></header><main><div class="id-shell"><nav class="id-rail" aria-label="Identity sections"><div class="id-rail-cap">Identity</div><a class="id-rail-item" href="/identity" aria-current="false"><span class="id-rail-label">Overview</span></a><a class="id-rail-item" href="/identity/clients" aria-current="false"><span class="id-rail-label">OIDC Clients</span><span class="id-rail-count">2</span></a><a class="id-rail-item" href="/identity/saml-sps" aria-current="false"><span class="id-rail-label">SAML SPs</span><span class="id-rail-count">2</span></a><a class="id-rail-item active" href="/identity/saml-idps" aria-current="page"><span class="id-rail-label">SAML IdPs</span><span class="id-rail-count">2</span></a><a class="id-rail-item" href="/identity/attribute-maps" aria-current="false"><span class="id-rail-label">Attribute Maps</span><span class="id-rail-count">1</span></a><a class="id-rail-item" href="/identity/bridge-routes" aria-current="false"><span class="id-rail-label">Bridge Routes</span><span class="id-rail-count">2</span></a><a class="id-rail-item" href="/identity/sessions" aria-current="false"><span class="id-rail-label">Sessions</span><span class="id-rail-count">2</span></a><a class="id-rail-item" href="/identity/monitoring" aria-current="false"><span class="id-rail-label">Monitoring</span></a></nav><div class="id-main"><h1>SAML identity providers</h1><p class="lede">External SAML 2.0 identity providers the gateway federates with.</p><nav class="tabs id-tabs" aria-label="Identity sections"><a class="tab" href="/identity" aria-current="false">Overview</a><a class="tab" href="/identity/clients" aria-current="false">OIDC Clients <span class="count">2</span></a><a class="tab" href="/identity/saml-sps" aria-current="false">SAML SPs <span class="count">2</span></a><a class="tab active" href="/identity/saml-idps" aria-current="page">SAML IdPs <span class="count">2</span></a><a class="tab" href="/identity/attribute-maps" aria-current="false">Attribute Maps <span class="count">1</span></a><a class="tab" href="/identity/bridge-routes" aria-current="false">Bridge Routes <span class="count">2</span></a><a class="tab" href="/identity/sessions" aria-current="false">Sessions <span class="count">2</span></a><a class="tab" href="/identity/monitoring" aria-current="false">Monitoring</a></nav><div class="id-strip id-strip-3"><div class="id-card"><span class="id-card-num">1</span><span class="id-card-label">Enabled</span></div><div class="id-card"><span class="id-card-num">1</span><span class="id-card-label">Disabled</span></div><div class="id-card"><span class="id-card-num">2</span><span class="id-card-label">Total</span></div></div><div class="tablewrap"><table class="id-table id-table-wide"><thead><tr><th scope="col">Identity provider</th><th scope="col">SSO URL</th><th scope="col">Binding</th><th scope="col">NameID format</th><th scope="col">State</th></tr></thead><tbody><tr><td class="id-obj"><span class="id-obj-name">Corp IdP</span><span class="id-obj-id">https://idp.example/metadata</span></td><td class="id-id">https://idp.example/sso</td><td class="id-id">HTTP-Redirect</td><td class="id-id">emailAddress</td><td><span class="id-pill id-pill-ok">enabled</span></td></tr><tr><td class="id-obj"><span class="id-obj-name">Backup IdP</span><span class="id-obj-id">https://backup-idp.example/metadata</span></td><td class="id-id">https://backup-idp.example/sso</td><td class="id-id">HTTP-Redirect</td><td class="id-id">persistent</td><td><span class="id-pill id-pill-warn">disabled</span></td></tr></tbody></table></div></div></div></main><footer class="foot"><p>Ironstone Gateway dashboard — OpenAPI 3.x in, gateway routes out. No Node, no npm; this page is rendered by Rust.</p></footer></body></html>

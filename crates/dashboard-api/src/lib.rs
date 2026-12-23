@@ -16,6 +16,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use axum::extract::{Form, Path as AxumPath, Query, Request, State};
+use dashboard_core::admin_api::{
+    AdminApi, AdminError, AdminList, AttributeMap, AuthRatePoint, BridgeRoute, BridgeTraffic,
+    IdpHealth, OidcClient, SamlIdp, SamlSp, Session as IdentitySession,
+};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
@@ -40,6 +44,8 @@ pub struct AppState {
     pub target: Target,
     /// The relationship graph (OpenFGA's half of the model), held in this process.
     pub relations: Mutex<Relations>,
+    /// Loopback client for the gateway admin API; the admin JWT stays server-side.
+    pub admin_api: AdminApi,
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -79,6 +85,14 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/search", get(search_page))
         .route("/portal/{id}", get(portal_page))
         .route("/portal/{id}/reference.md", get(portal_markdown))
+        .route("/identity", get(identity_overview))
+        .route("/identity/clients", get(identity_clients))
+        .route("/identity/saml-sps", get(identity_saml_sps))
+        .route("/identity/saml-idps", get(identity_saml_idps))
+        .route("/identity/attribute-maps", get(identity_attribute_maps))
+        .route("/identity/bridge-routes", get(identity_bridge_routes))
+        .route("/identity/sessions", get(identity_sessions))
+        .route("/identity/monitoring", get(identity_monitoring))
         .route("/try", get(try_form).post(try_submit))
         .route("/health", get(health))
         .route("/style.css", get(style_css))
@@ -175,6 +189,8 @@ fn route_family(path: &str) -> &'static str {
         "apis"
     } else if path.starts_with("/apis/") {
         "api-detail"
+    } else if path.starts_with("/identity") {
+        "identity"
     } else if path.starts_with("/try") {
         "try"
     } else if path.starts_with("/health") {
@@ -302,6 +318,7 @@ fn page(title: &str, body: MaudHtml) -> String {
                         a href="/apis/import" { "Import" }
                         a href="/deployments" { "Deployments" }
                         a href="/consumers" { "Consumers" }
+                        a href="/identity" { "Identity" }
                         a href="/try" { "Playground" }
                         a href="/analytics" { "Analytics" }
                         a href="/pq" { "PQ" }
@@ -1761,13 +1778,1238 @@ textarea{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.82rem}
 pre.diff{background:var(--paper);border:1px solid var(--line);border-radius:10px;padding:.8rem 1rem;overflow-x:auto;font-size:.86rem;line-height:1.45}
 .ok{border-left:4px solid var(--green);padding-left:.6rem}
 .empty{color:var(--muted);font-style:italic}
+.cards.wrap{flex-wrap:wrap}
+.tabs{display:flex;flex-wrap:wrap;gap:.35rem;margin:.8rem 0 1rem;padding-bottom:.45rem;border-bottom:1px solid var(--line)}
+.tab{display:inline-flex;align-items:center;gap:.35rem;padding:.35rem .65rem;border:1px solid var(--line);border-radius:999px;text-decoration:none;color:var(--ink);background:var(--paper);font-size:.88rem}
+.tab.active{border-color:var(--accent);color:var(--accent)}
+.tab .count{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.75rem;color:var(--muted);background:var(--bg);border:1px solid var(--line);border-radius:999px;padding:0 .35rem}
+.tab.active .count{color:var(--accent);border-color:var(--accent)}
+.banner.err{border-left:3px solid var(--red);background:var(--paper);padding:.8rem 1rem;margin:1rem 0}
+.banner.err p{margin:.25rem 0}
+.tablewrap{overflow-x:auto}
+.badge.err{color:var(--red);border-color:var(--red)}
+.idwrap{overflow-wrap:anywhere;word-break:break-word}
 .foot{border-top:1px solid var(--line);padding:1rem 1.25rem;color:var(--muted);font-size:.82rem}
 .navsearch{display:inline-flex;margin-left:1rem}.navsearch input{width:15rem;padding:.3rem .5rem;font-size:.85rem}
 .status{font-size:1.05rem}.status.s200,.status.s201{color:var(--green)}.status.s401,.status.s403,.status.s404,.status.s429{color:var(--red)}
 .trace{margin:.4rem 0 0;padding-left:1.2rem;font-size:.9rem}
 .portal{background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:1rem;white-space:pre-wrap;font-size:.85rem;line-height:1.45}
-@media(max-width:760px){.inline{flex-direction:column;align-items:stretch}.grid2{grid-template-columns:1fr}.row{flex-direction:column}}
+:root{--amber-ink:#8a4f00}
+a:hover{text-decoration-thickness:2px}
+.btn:hover{filter:brightness(.95)}
+.tab:hover{border-color:var(--accent)}
+a:focus-visible,.btn:focus-visible,.tab:focus-visible,.id-rail-item:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.id-shell{display:grid;grid-template-columns:minmax(0,1fr);gap:1rem}
+.id-main{min-width:0}
+.id-rail{display:none}
+.id-tabs{display:flex}
+.id-rail-cap{padding:0 .6rem .4rem;font-size:.68rem;font-weight:600;text-transform:uppercase;letter-spacing:.12em;color:var(--muted)}
+.id-rail-item{display:flex;align-items:center;justify-content:space-between;gap:.5rem;padding:.4rem .6rem;border-left:2px solid transparent;text-decoration:none;color:var(--ink);font-size:.88rem}
+.id-rail-item:hover{border-left-color:var(--accent);background:var(--paper)}
+.id-rail-item.active{border-left-color:var(--accent);color:var(--accent);font-weight:600;background:var(--paper)}
+.id-rail-count,.id-countpair{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.75rem;color:var(--muted);font-variant-numeric:tabular-nums}
+.id-rail-count{background:var(--bg);border:1px solid var(--line);border-radius:999px;padding:0 .35rem}
+.id-rail-item.active .id-rail-count{color:var(--accent);border-color:var(--accent)}
+.id-lab{font-size:.7rem;font-weight:600;text-transform:uppercase;letter-spacing:.1em;color:var(--muted)}
+.id-strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(11rem,1fr));gap:1px;background:var(--line);border:1px solid var(--line);border-radius:10px;overflow:hidden;margin:1rem 0}
+.id-card{background:var(--paper);padding:.85rem 1rem;min-width:0}
+.id-card-num{display:block;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:1.7rem;font-weight:700;line-height:1.1;font-variant-numeric:tabular-nums}
+.id-card-label{display:block;margin-top:.25rem;font-size:.68rem;font-weight:600;text-transform:uppercase;letter-spacing:.1em;color:var(--muted)}
+.id-card-sub{display:block;font-size:.75rem;color:var(--muted)}
+.id-table{min-width:38rem}
+.id-table-wide{min-width:44rem}
+.id-table-slim{min-width:0}
+.id-table th{font-size:.68rem;font-weight:600;letter-spacing:.1em;text-transform:uppercase;color:var(--muted);padding:.5rem .6rem;border-bottom:1px solid var(--line);white-space:nowrap}
+.id-table td{padding:.55rem .6rem;border-bottom:1px solid var(--line);vertical-align:top}
+.id-table th.num,.id-table td.num{text-align:right;font-variant-numeric:tabular-nums}
+.id-obj-name{display:block;color:var(--ink);font-weight:600;white-space:nowrap}
+.id-obj-id{display:block;margin-top:.15rem;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.78rem;color:var(--muted);overflow-wrap:anywhere}
+.id-id{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.8rem;color:var(--muted);overflow-wrap:anywhere}
+.id-nowrap{white-space:nowrap}
+.id-pill{display:inline-flex;align-items:center;gap:.35rem;padding:.08rem .5rem;border-radius:999px;font-size:.75rem;border:1px solid var(--line);background:var(--paper);color:var(--ink);white-space:nowrap}
+.id-pill::before{content:"";width:.42rem;height:.42rem;border-radius:50%;background:currentColor;flex:none}
+.id-pill-ok{color:var(--green);border-color:var(--green)}
+.id-pill-warn{color:var(--amber-ink);border-color:var(--amber)}
+.id-pill-bad{color:var(--red);border-color:var(--red)}
+.id-pill-off{color:var(--muted);border-color:var(--line)}
+.id-pill-proto{color:var(--muted);font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.68rem;letter-spacing:.04em}
+.id-pill-proto::before{display:none}
+.id-proto{display:inline-flex;align-items:center;gap:.3rem;flex-wrap:wrap}
+.id-proto-sep{color:var(--muted);font-family:ui-monospace,Menlo,Consolas,monospace}
+.id-sec{margin:1.4rem 0 .3rem;font-size:1.05rem}
+.id-sec-cap{margin:0 0 .4rem;font-size:.82rem;color:var(--muted)}
+.id-err{border:1px solid var(--line);border-left:3px solid var(--red);border-radius:0 10px 10px 0;background:var(--paper);padding:.9rem 1.1rem;margin:1rem 0}
+.id-err p{margin:.25rem 0}
+.id-err-title{font-weight:600;margin:0 0 .35rem}
+.id-err-msg{margin:.3rem 0;padding:.45rem .6rem;border:1px solid var(--line);border-radius:6px;background:var(--bg);overflow-wrap:anywhere}
+.id-dot{display:inline-block;width:.5rem;height:.5rem;border-radius:50%;background:var(--line);flex:none}
+.id-dot-ok{background:var(--green)}
+.id-dot-warn{background:var(--amber)}
+.id-dot-bad{background:var(--red)}
+.id-dot-off{background:transparent;border:1px solid var(--muted)}
+.id-graph{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.25fr) minmax(0,1fr);column-gap:3.2rem;row-gap:1rem;align-items:start;margin:1.2rem 0 1.4rem}
+.id-graph-col{min-width:0}
+.id-graph-cap{margin:0 0 .5rem;padding-bottom:.35rem;border-bottom:1px solid var(--line);font-size:.68rem;font-weight:600;text-transform:uppercase;letter-spacing:.1em;color:var(--muted)}
+.id-graph-sub{display:flex;align-items:center;justify-content:space-between;gap:.5rem;margin:.7rem 0 .25rem}
+.id-graph-empty{color:var(--muted);font-size:.82rem;font-style:italic;margin:.35rem 0}
+.id-node{padding:.45rem 0;border-bottom:1px solid var(--line);min-width:0}
+.id-node-top{display:flex;align-items:center;justify-content:space-between;gap:.5rem;flex-wrap:wrap}
+.id-node-name{font-weight:600;color:var(--ink)}
+.id-node-meta{display:flex;align-items:center;gap:.4rem;flex-wrap:wrap;margin-top:.15rem;font-size:.78rem;color:var(--muted)}
+.id-node-lat{margin-left:auto;font-family:ui-monospace,Menlo,Consolas,monospace;font-variant-numeric:tabular-nums}
+.id-hop{position:relative;margin:.2rem 0 .55rem;padding:.5rem .65rem;border:1px solid var(--line);border-radius:8px;background:var(--paper);min-width:0}
+.id-hop::before,.id-hop::after{content:"──▶";position:absolute;top:50%;transform:translateY(-50%);font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.7rem;color:var(--accent);white-space:nowrap}
+.id-hop::before{right:calc(100% + .15rem)}
+.id-hop::after{left:calc(100% + .15rem)}
+.id-hop-flow{display:flex;align-items:center;gap:.35rem;flex-wrap:wrap}
+.id-hop-arrow{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.75rem;color:var(--muted)}
+.id-hop-name{display:block;font-weight:600;margin-top:.25rem}
+.id-hop-meta{display:block;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.76rem;color:var(--muted);overflow-wrap:anywhere}
+@media(max-width:1240px){.top{flex-wrap:wrap;row-gap:.4rem}.top nav{order:3;display:flex;flex-wrap:wrap;gap:.1rem .75rem;width:100%}.top nav a{margin-left:0;white-space:nowrap}}
+@media(min-width:1100px){.id-shell{grid-template-columns:12rem minmax(0,1fr);gap:1.5rem}.id-rail{display:block;position:sticky;top:1rem;border-right:1px solid var(--line);padding-right:.5rem}.id-tabs{display:none}}
+@media(max-width:760px){.inline{flex-direction:column;align-items:stretch}.grid2{grid-template-columns:1fr}.row{flex-direction:column}.navsearch{display:none}.id-strip{grid-template-columns:repeat(2,minmax(0,1fr))}.id-strip-3{grid-template-columns:repeat(3,minmax(0,1fr))}.id-graph{grid-template-columns:minmax(0,1fr);column-gap:0;row-gap:.6rem}.id-hop::before,.id-hop::after{display:none}.id-table,.id-table-wide{min-width:40rem}}
 "#;
+
+// --------------------------------------------------------------- identity ----
+
+/// Counts shown on the identity sub-nav. A count is `None` when that list could not be read on
+/// this request, so an unavailable section says `—` instead of pretending to be empty.
+#[derive(Debug, Default, Clone, Copy)]
+struct IdentityCounts {
+    clients: Option<usize>,
+    saml_sps: Option<usize>,
+    saml_idps: Option<usize>,
+    attribute_maps: Option<usize>,
+    bridge_routes: Option<usize>,
+    sessions: Option<usize>,
+}
+
+impl IdentityCounts {
+    /// A count for one section. The overview is a map of the estate, not a list of objects, so it
+    /// has no honest total: summing clients, SPs, IdPs and sessions would answer no question.
+    fn get(&self, key: &str) -> Option<usize> {
+        match key {
+            "overview" => None,
+            "clients" => self.clients,
+            "saml-sps" => self.saml_sps,
+            "saml-idps" => self.saml_idps,
+            "attribute-maps" => self.attribute_maps,
+            "bridge-routes" => self.bridge_routes,
+            "sessions" => self.sessions,
+            _ => None,
+        }
+    }
+}
+
+struct IdentityData {
+    clients: Result<AdminList<OidcClient>, AdminError>,
+    saml_sps: Result<AdminList<SamlSp>, AdminError>,
+    saml_idps: Result<AdminList<SamlIdp>, AdminError>,
+    attribute_maps: Result<AdminList<AttributeMap>, AdminError>,
+    bridge_routes: Result<AdminList<BridgeRoute>, AdminError>,
+    sessions: Result<AdminList<IdentitySession>, AdminError>,
+}
+
+impl IdentityData {
+    /// Load the six identity lists once. The admin API list endpoints are in-memory filters, so
+    /// the sub-nav can show a count for every section without a second round of page-specific
+    /// requests. A transport/config failure on the first call is not retried five more times.
+    fn load(api: &AdminApi) -> Self {
+        let clients = api.clients();
+        if let Err(err) = &clients {
+            if err.is_transport() || err.is_config() {
+                return Self {
+                    clients: Err(err.clone()),
+                    saml_sps: Err(err.clone()),
+                    saml_idps: Err(err.clone()),
+                    attribute_maps: Err(err.clone()),
+                    bridge_routes: Err(err.clone()),
+                    sessions: Err(err.clone()),
+                };
+            }
+        }
+        Self {
+            saml_sps: api.saml_sps(),
+            saml_idps: api.saml_idps(),
+            attribute_maps: api.attribute_maps(),
+            bridge_routes: api.bridge_routes(),
+            sessions: api.sessions(),
+            clients,
+        }
+    }
+
+    fn counts(&self) -> IdentityCounts {
+        IdentityCounts {
+            clients: self.clients.as_ref().ok().map(|l| l.total),
+            saml_sps: self.saml_sps.as_ref().ok().map(|l| l.total),
+            saml_idps: self.saml_idps.as_ref().ok().map(|l| l.total),
+            attribute_maps: self.attribute_maps.as_ref().ok().map(|l| l.total),
+            bridge_routes: self.bridge_routes.as_ref().ok().map(|l| l.total),
+            sessions: self.sessions.as_ref().ok().map(|l| l.total),
+        }
+    }
+}
+
+struct MonitoringData {
+    idp_health: Result<AdminList<IdpHealth>, AdminError>,
+    auth_rate: Result<AdminList<AuthRatePoint>, AdminError>,
+    bridge_traffic: Result<BridgeTraffic, AdminError>,
+}
+
+impl MonitoringData {
+    fn load(api: &AdminApi) -> Self {
+        let idp_health = api.idp_health();
+        if let Err(err) = &idp_health {
+            if err.is_transport() || err.is_config() {
+                return Self {
+                    idp_health: Err(err.clone()),
+                    auth_rate: Err(err.clone()),
+                    bridge_traffic: Err(err.clone()),
+                };
+            }
+        }
+        let auth_rate = api.auth_rate();
+        if let Err(err) = &auth_rate {
+            if err.is_transport() || err.is_config() {
+                return Self {
+                    idp_health,
+                    auth_rate: Err(err.clone()),
+                    bridge_traffic: Err(err.clone()),
+                };
+            }
+        }
+        Self {
+            idp_health,
+            auth_rate,
+            bridge_traffic: api.bridge_traffic(),
+        }
+    }
+}
+
+fn identity_denied(st: &Arc<AppState>, headers: &HeaderMap) -> Option<Response> {
+    let (_actor, principal) = authz_actor(st, headers);
+    require_session(st, &principal, "viewing identity", "identity")
+        .map(|decision| forbidden("Identity denied", &decision, "/identity"))
+}
+
+fn count_label(count: Option<usize>) -> String {
+    count
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "—".to_string())
+}
+
+/// Sections that hold a list with an honest count. Overview and Monitoring are views, not lists, so
+/// they never carry a count badge (a `—` there would read as "unavailable").
+fn section_has_count(key: &str) -> bool {
+    !matches!(key, "overview" | "monitoring")
+}
+
+const IDENTITY_SECTIONS: [(&str, &str, &str); 8] = [
+    ("overview", "/identity", "Overview"),
+    ("clients", "/identity/clients", "OIDC Clients"),
+    ("saml-sps", "/identity/saml-sps", "SAML SPs"),
+    ("saml-idps", "/identity/saml-idps", "SAML IdPs"),
+    ("attribute-maps", "/identity/attribute-maps", "Attribute Maps"),
+    ("bridge-routes", "/identity/bridge-routes", "Bridge Routes"),
+    ("sessions", "/identity/sessions", "Sessions"),
+    ("monitoring", "/identity/monitoring", "Monitoring"),
+];
+
+/// The compact sub-navigation shown below 1100 px: one row of tabs with count badges, wrapping.
+fn identity_tabs(active: &str, counts: &IdentityCounts) -> MaudHtml {
+    html! {
+        nav class="tabs id-tabs" aria-label="Identity sections" {
+            @for (key, href, label) in IDENTITY_SECTIONS {
+                a
+                    class=(if key == active { "tab active" } else { "tab" })
+                    href=(href)
+                    aria-current=(if key == active { "page" } else { "false" })
+                {
+                    (label)
+                    @if section_has_count(key) {
+                        " "
+                        span class="count" { (count_label(counts.get(key))) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The sticky left rail shown at 1100 px and wider: the eight sections, their honest counts and a
+/// hairline marker on the active one. There is no count on Overview because it sums nothing.
+fn identity_rail(active: &str, counts: &IdentityCounts) -> MaudHtml {
+    html! {
+        nav class="id-rail" aria-label="Identity sections" {
+            div class="id-rail-cap" { "Identity" }
+            @for (key, href, label) in IDENTITY_SECTIONS {
+                a
+                    class=(if key == active { "id-rail-item active" } else { "id-rail-item" })
+                    href=(href)
+                    aria-current=(if key == active { "page" } else { "false" })
+                {
+                    span class="id-rail-label" { (label) }
+                    @if section_has_count(key) {
+                        span class="id-rail-count" { (count_label(counts.get(key))) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn identity_page_body(
+    title: &str,
+    lede: &str,
+    active: &str,
+    counts: &IdentityCounts,
+    content: MaudHtml,
+) -> MaudHtml {
+    html! {
+        div class="id-shell" {
+            (identity_rail(active, counts))
+            div class="id-main" {
+                h1 { (title) }
+                p .lede { (lede) }
+                (identity_tabs(active, counts))
+                (content)
+            }
+        }
+    }
+}
+
+fn identity_error_body(
+    title: &str,
+    lede: &str,
+    active: &str,
+    current_path: &str,
+    api: &AdminApi,
+    counts: &IdentityCounts,
+    err: &AdminError,
+) -> MaudHtml {
+    let card = html! {
+        div class="banner err id-err" role="alert" {
+            p class="id-err-title" { "Identity data is unavailable." }
+            p class="id-err-msg mono" { (err.to_string()) }
+            p .hint {
+                "Check that the gateway admin API is running at " span .mono { (api.base_url()) }
+                " and that " span .mono { "IRONSTONE_ADMIN_TOKEN" } " (or "
+                span .mono { "IRONSTONE_ADMIN_EMAIL" } " and "
+                span .mono { "IRONSTONE_ADMIN_PASSWORD" } ") is configured, then retry."
+            }
+            p { a class="btn" href=(current_path) { "Retry" } }
+        }
+    };
+    identity_page_body(title, lede, active, counts, card)
+}
+
+/// The summary strip: one grammar on every page — a mono tabular value, a micro-label and an
+/// optional sub-caption — laid out as a single bordered ledger so 4 cards never orphan at 1440 and
+/// always pair 2×2 (or 3 across for a three-card page) at 390.
+fn summary_strip(cards: &[(&str, String, &str)]) -> MaudHtml {
+    let class = format!("id-strip id-strip-{}", cards.len());
+    html! {
+        div class=(class) {
+            @for (label, value, sub) in cards {
+                div class="id-card" {
+                    span class="id-card-num" { (value) }
+                    span class="id-card-label" { (label) }
+                    @if !sub.is_empty() {
+                        span class="id-card-sub" { (sub) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn table_scroll(inner: MaudHtml) -> MaudHtml {
+    html! { div class="tablewrap" { (inner) } }
+}
+
+/// Status is a pill with a leading dot; the colour lives in `id-pill-*` and the text names the state
+/// so colour is never the only channel.
+fn id_pill(text: &str, level: &str) -> MaudHtml {
+    let class = if level.is_empty() {
+        "id-pill id-pill-off".to_string()
+    } else {
+        format!("id-pill id-pill-{level}")
+    };
+    html! { span class=(class) { (text) } }
+}
+
+fn id_dot(level: &str) -> MaudHtml {
+    let class = if level.is_empty() {
+        "id-dot id-dot-off".to_string()
+    } else {
+        format!("id-dot id-dot-{level}")
+    };
+    html! { span class=(class) aria-hidden="true" {} }
+}
+
+fn enabled_badge(enabled: bool) -> MaudHtml {
+    if enabled {
+        id_pill("enabled", "ok")
+    } else {
+        id_pill("disabled", "warn")
+    }
+}
+
+fn route_state_badge(enabled: bool, is_draft: bool) -> MaudHtml {
+    if is_draft {
+        id_pill("draft", "warn")
+    } else if enabled {
+        id_pill("enabled", "ok")
+    } else {
+        id_pill("disabled", "warn")
+    }
+}
+
+/// An ended session is normal history, not an error: neutral, never red.
+fn active_badge(is_active: bool) -> MaudHtml {
+    if is_active {
+        id_pill("active", "ok")
+    } else {
+        id_pill("inactive", "off")
+    }
+}
+
+fn health_level(status: &str) -> &'static str {
+    match status.to_ascii_lowercase().as_str() {
+        "healthy" | "ok" | "up" => "ok",
+        "degraded" | "warning" | "unknown" | "disabled" => "warn",
+        "unhealthy" | "down" | "error" | "failed" => "bad",
+        _ => "",
+    }
+}
+
+fn health_badge(status: &str) -> MaudHtml {
+    id_pill(status, health_level(status))
+}
+
+/// The two-line object cell that opens every identity row: the object's name in ink, its identifier
+/// in mono muted underneath, wrapped rather than ellipsised.
+fn object_cell(name: &str, id: &str) -> MaudHtml {
+    let name = if name.is_empty() { "—" } else { name };
+    let id = if id.is_empty() { "—" } else { id };
+    html! {
+        td class="id-obj" {
+            span class="id-obj-name" { (name) }
+            span class="id-obj-id" { (id) }
+        }
+    }
+}
+
+fn protocol_label(protocol: &str) -> String {
+    match protocol.to_ascii_lowercase().as_str() {
+        "saml" => "SAML".to_string(),
+        "oidc" => "OIDC".to_string(),
+        "wsfed" | "ws-fed" | "ws_fed" => "WS-Fed".to_string(),
+        "" => "—".to_string(),
+        _ => protocol.to_string(),
+    }
+}
+
+fn protocol_pill(protocol: &str) -> MaudHtml {
+    html! { span class="id-pill id-pill-proto" { (protocol_label(protocol)) } }
+}
+
+/// `SAML ▸ OIDC` — the row grammar's protocol pill pair.
+fn protocol_pair(source: &str, target: &str) -> MaudHtml {
+    html! {
+        span class="id-proto" {
+            (protocol_pill(source))
+            span class="id-proto-sep" aria-hidden="true" { "▸" }
+            (protocol_pill(target))
+        }
+    }
+}
+
+fn first_host(uri: &str) -> String {
+    let without_scheme = uri.split_once("://").map(|(_, rest)| rest).unwrap_or(uri);
+    let hostport = without_scheme.split('/').next().unwrap_or("");
+    hostport
+        .split([':', '?', '#'])
+        .next()
+        .unwrap_or(hostport)
+        .to_string()
+}
+
+fn redirect_summary(uris: &[String]) -> MaudHtml {
+    if uris.is_empty() {
+        html! { span class="mono" { "—" } }
+    } else {
+        html! {
+            (uris.len()) " "
+            span class="mono idwrap" { (first_host(&uris[0])) }
+        }
+    }
+}
+
+fn idp_health_reconciliation(seen: usize, registered: Option<usize>) -> String {
+    match registered {
+        Some(r) => format!(
+            "{seen} IdP{} reported by health checks — {r} registered as SAML IdP{}",
+            if seen == 1 { "" } else { "s" },
+            if r == 1 { "" } else { "s" }
+        ),
+        None => format!(
+            "{seen} IdP{} reported by health checks",
+            if seen == 1 { "" } else { "s" }
+        ),
+    }
+}
+
+/// The IdP health section, captioned with the reconciliation: health checks cover every IdP the
+/// gateway probes, which is not the same list as the SAML IdPs registered in the admin API.
+fn idp_health_section(items: &[IdpHealth], registered: Option<usize>) -> MaudHtml {
+    html! {
+        h2 class="id-sec" { "IdP health" }
+        p class="id-sec-cap" { (idp_health_reconciliation(items.len(), registered)) }
+        @if items.is_empty() {
+            p .empty { "No IdP health entries are reported by the admin API." }
+        } @else {
+            (idp_health_table(items))
+        }
+    }
+}
+
+fn idp_health_table(items: &[IdpHealth]) -> MaudHtml {
+    table_scroll(html! {
+        table class="id-table" {
+            thead {
+                tr {
+                    th scope="col" { "IdP" }
+                    th scope="col" { "Status" }
+                    th scope="col" class="num" { "Latency" }
+                }
+            }
+            tbody {
+                @for h in items {
+                    tr {
+                        (object_cell(&h.name, &h.entity_id))
+                        td { (health_badge(&h.status)) }
+                        td .num {
+                            @if let Some(ms) = h.avg_latency_ms {
+                                (format!("{ms:.0} ms"))
+                            } @else {
+                                "—"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// The overview's trust graph: IdPs on the left, bridge routes as the hops in the middle, SAML SPs
+/// and OIDC clients on the right. CSS grid and mono connectors only — it degrades to a single
+/// stacked column at ≤760 px.
+fn trust_graph(
+    health: &[IdpHealth],
+    routes: &[BridgeRoute],
+    sps: &[SamlSp],
+    clients: &[OidcClient],
+    registered_idps: Option<usize>,
+) -> MaudHtml {
+    let sp_on = sps.iter().filter(|s| s.enabled).count();
+    let client_on = clients.iter().filter(|c| c.enabled).count();
+    let idp_cap = match registered_idps {
+        Some(r) => format!("{} health-checked · {r} registered", health.len()),
+        None => format!("{} health-checked", health.len()),
+    };
+    html! {
+        div class="id-graph" role="group" aria-label="Federation trust graph" {
+            div class="id-graph-col" {
+                p class="id-graph-cap" { "Identity providers — " (idp_cap) }
+                @if health.is_empty() {
+                    p class="id-graph-empty" { "No IdP health entries are reported." }
+                }
+                @for h in health {
+                    div class="id-node" {
+                        div class="id-node-top" {
+                            span class="id-node-name" { (h.name) }
+                            (protocol_pill("saml"))
+                        }
+                        div class="id-node-meta" {
+                            (id_dot(health_level(&h.status)))
+                            span { (h.status) }
+                            @if let Some(ms) = h.avg_latency_ms {
+                                span class="id-node-lat" { (format!("{ms:.0} ms")) }
+                            }
+                        }
+                    }
+                }
+            }
+            div class="id-graph-col" {
+                p class="id-graph-cap" { "Bridge routes — hops" }
+                @if routes.is_empty() {
+                    p class="id-graph-empty" { "No bridge routes are registered." }
+                }
+                @for r in routes {
+                    div class="id-hop" {
+                        div class="id-hop-flow" {
+                            (protocol_pill(&r.source_protocol))
+                            span class="id-hop-arrow" aria-hidden="true" { "──▶" }
+                            (protocol_pill(&r.target_protocol))
+                            (route_state_badge(r.enabled, r.is_draft))
+                        }
+                        span class="id-hop-name" { (r.name) }
+                        span class="id-hop-meta" { (r.source_id) " ▸ " (r.target_id) }
+                    }
+                }
+            }
+            div class="id-graph-col" {
+                p class="id-graph-cap" { "Receiving applications" }
+                div class="id-graph-group" {
+                    div class="id-graph-sub" {
+                        span class="id-lab" { "SAML SPs" }
+                        span class="id-countpair" { (format!("{sp_on}/{}", sps.len())) " enabled" }
+                    }
+                    @if sps.is_empty() {
+                        p class="id-graph-empty" { "None registered." }
+                    }
+                    @for s in sps {
+                        div class="id-node" {
+                            div class="id-node-top" {
+                                span class="id-node-name" { (if s.name.is_empty() { "—" } else { &s.name }) }
+                                (protocol_pill("saml"))
+                            }
+                            div class="id-node-meta" {
+                                (id_dot(if s.enabled { "ok" } else { "warn" }))
+                                span { (if s.enabled { "enabled" } else { "disabled" }) }
+                                span class="mono" { (s.id) }
+                            }
+                        }
+                    }
+                }
+                div class="id-graph-group" {
+                    div class="id-graph-sub" {
+                        span class="id-lab" { "OIDC clients" }
+                        span class="id-countpair" {
+                            (format!("{client_on}/{}", clients.len())) " enabled"
+                        }
+                    }
+                    @if clients.is_empty() {
+                        p class="id-graph-empty" { "None registered." }
+                    }
+                    @for c in clients {
+                        div class="id-node" {
+                            div class="id-node-top" {
+                                span class="id-node-name" {
+                                    (if c.client_name.is_empty() { "—" } else { &c.client_name })
+                                }
+                                (protocol_pill("oidc"))
+                            }
+                            div class="id-node-meta" {
+                                (id_dot(if c.enabled { "ok" } else { "warn" }))
+                                span { (if c.enabled { "enabled" } else { "disabled" }) }
+                                span class="mono" { (c.id) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn identity_overview(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    if let Some(resp) = identity_denied(&st, &headers) {
+        return Ok(resp);
+    }
+    let data = IdentityData::load(&st.admin_api);
+    let counts = data.counts();
+    let title = "Identity";
+    let lede = "OIDC clients, SAML providers, bridge routes and live sessions, as reported by the gateway admin API.";
+    let (clients, sps, idps, routes) = match (
+        &data.clients,
+        &data.saml_sps,
+        &data.saml_idps,
+        &data.bridge_routes,
+    ) {
+        (Ok(c), Ok(s), Ok(i), Ok(r)) => (c, s, i, r),
+        (Err(err), _, _, _) | (_, Err(err), _, _) | (_, _, Err(err), _) | (_, _, _, Err(err)) => {
+            let body =
+                identity_error_body(title, lede, "overview", "/identity", &st.admin_api, &counts, err);
+            return Ok(Html(page(title, body)).into_response());
+        }
+    };
+    let health = match st.admin_api.idp_health() {
+        Ok(health) => health,
+        Err(err) => {
+            let body = identity_error_body(
+                title,
+                lede,
+                "overview",
+                "/identity",
+                &st.admin_api,
+                &counts,
+                &err,
+            );
+            return Ok(Html(page(title, body)).into_response());
+        }
+    };
+    let clients_enabled = clients.items.iter().filter(|c| c.enabled).count();
+    let sps_enabled = sps.items.iter().filter(|s| s.enabled).count();
+    let idps_enabled = idps.items.iter().filter(|i| i.enabled).count();
+    let routes_enabled = routes.items.iter().filter(|r| r.enabled).count();
+    let all_empty = clients.items.is_empty()
+        && sps.items.is_empty()
+        && idps.items.is_empty()
+        && routes.items.is_empty()
+        && health.items.is_empty();
+    let strip = summary_strip(&[
+        ("Clients", format!("{clients_enabled}/{}", clients.total), "enabled / total"),
+        ("SAML SPs", format!("{sps_enabled}/{}", sps.total), "enabled / total"),
+        ("SAML IdPs", format!("{idps_enabled}/{}", idps.total), "enabled / total"),
+        ("Bridge routes", format!("{routes_enabled}/{}", routes.total), "enabled / total"),
+    ]);
+    let content = html! {
+        @if !all_empty {
+            (trust_graph(
+                &health.items,
+                &routes.items,
+                &sps.items,
+                &clients.items,
+                counts.saml_idps
+            ))
+        }
+        (strip)
+        @if all_empty {
+            p .empty { "No identity objects are registered with the admin API." }
+        } @else {
+            (idp_health_section(&health.items, counts.saml_idps))
+        }
+    };
+    let body = identity_page_body(title, lede, "overview", &counts, content);
+    Ok(Html(page(title, body)).into_response())
+}
+
+async fn identity_clients(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    if let Some(resp) = identity_denied(&st, &headers) {
+        return Ok(resp);
+    }
+    let data = IdentityData::load(&st.admin_api);
+    let counts = data.counts();
+    let title = "OIDC clients";
+    let lede = "OAuth2/OIDC clients registered with the gateway admin API.";
+    let content = match data.clients {
+        Err(err) => identity_error_body(
+            title,
+            lede,
+            "clients",
+            "/identity/clients",
+            &st.admin_api,
+            &counts,
+            &err,
+        ),
+        Ok(list) => {
+            let enabled = list.items.iter().filter(|c| c.enabled).count();
+            let disabled = list.items.iter().filter(|c| !c.enabled).count();
+            let body = html! {
+                (summary_strip(&[
+                    ("Enabled", enabled.to_string(), ""),
+                    ("Disabled", disabled.to_string(), ""),
+                    ("Total", list.total.to_string(), ""),
+                ]))
+                @if list.items.is_empty() {
+                    p .empty { "No OIDC clients are registered with the admin API." }
+                } @else {
+                    (table_scroll(html! {
+                        table class="id-table" {
+                            thead {
+                                tr {
+                                    th scope="col" { "Client" }
+                                    th scope="col" { "Tenant" }
+                                    th scope="col" { "Redirect URIs" }
+                                    th scope="col" { "Grant types" }
+                                    th scope="col" { "State" }
+                                }
+                            }
+                            tbody {
+                                @for c in &list.items {
+                                    tr {
+                                        (object_cell(&c.client_name, &c.id))
+                                        td class="id-id" { (c.tenant_id) }
+                                        td class="id-nowrap" { (redirect_summary(&c.redirect_uris)) }
+                                        td class="id-id" {
+                                            @if c.grant_types.is_empty() {
+                                                "—"
+                                            } @else {
+                                                (c.grant_types.join(", "))
+                                            }
+                                        }
+                                        td { (enabled_badge(c.enabled)) }
+                                    }
+                                }
+                            }
+                        }
+                    }))
+                }
+            };
+            identity_page_body(title, lede, "clients", &counts, body)
+        }
+    };
+    Ok(Html(page(title, content)).into_response())
+}
+
+async fn identity_saml_sps(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    if let Some(resp) = identity_denied(&st, &headers) {
+        return Ok(resp);
+    }
+    let data = IdentityData::load(&st.admin_api);
+    let counts = data.counts();
+    let title = "SAML service providers";
+    let lede = "SAML 2.0 service providers that use this gateway as their identity provider.";
+    let content = match data.saml_sps {
+        Err(err) => identity_error_body(
+            title,
+            lede,
+            "saml-sps",
+            "/identity/saml-sps",
+            &st.admin_api,
+            &counts,
+            &err,
+        ),
+        Ok(list) => {
+            let enabled = list.items.iter().filter(|s| s.enabled).count();
+            let disabled = list.items.iter().filter(|s| !s.enabled).count();
+            let body = html! {
+                (summary_strip(&[
+                    ("Enabled", enabled.to_string(), ""),
+                    ("Disabled", disabled.to_string(), ""),
+                    ("Total", list.total.to_string(), ""),
+                ]))
+                @if list.items.is_empty() {
+                    p .empty { "No SAML service providers are registered with the admin API." }
+                } @else {
+                    (table_scroll(html! {
+                        table class="id-table id-table-wide" {
+                            thead {
+                                tr {
+                                    th scope="col" { "Service provider" }
+                                    th scope="col" { "ACS URL" }
+                                    th scope="col" { "Binding" }
+                                    th scope="col" { "NameID format" }
+                                    th scope="col" { "State" }
+                                }
+                            }
+                            tbody {
+                                @for s in &list.items {
+                                    tr {
+                                        (object_cell(&s.name, &s.entity_id))
+                                        td class="id-id" { (s.acs_url) }
+                                        td class="id-id" { (s.acs_binding) }
+                                        td class="id-id" { (s.name_id_format) }
+                                        td { (enabled_badge(s.enabled)) }
+                                    }
+                                }
+                            }
+                        }
+                    }))
+                }
+            };
+            identity_page_body(title, lede, "saml-sps", &counts, body)
+        }
+    };
+    Ok(Html(page(title, content)).into_response())
+}
+
+async fn identity_saml_idps(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    if let Some(resp) = identity_denied(&st, &headers) {
+        return Ok(resp);
+    }
+    let data = IdentityData::load(&st.admin_api);
+    let counts = data.counts();
+    let title = "SAML identity providers";
+    let lede = "External SAML 2.0 identity providers the gateway federates with.";
+    let content = match data.saml_idps {
+        Err(err) => identity_error_body(
+            title,
+            lede,
+            "saml-idps",
+            "/identity/saml-idps",
+            &st.admin_api,
+            &counts,
+            &err,
+        ),
+        Ok(list) => {
+            let enabled = list.items.iter().filter(|i| i.enabled).count();
+            let disabled = list.items.iter().filter(|i| !i.enabled).count();
+            let body = html! {
+                (summary_strip(&[
+                    ("Enabled", enabled.to_string(), ""),
+                    ("Disabled", disabled.to_string(), ""),
+                    ("Total", list.total.to_string(), ""),
+                ]))
+                @if list.items.is_empty() {
+                    p .empty { "No SAML identity providers are registered with the admin API." }
+                } @else {
+                    (table_scroll(html! {
+                        table class="id-table id-table-wide" {
+                            thead {
+                                tr {
+                                    th scope="col" { "Identity provider" }
+                                    th scope="col" { "SSO URL" }
+                                    th scope="col" { "Binding" }
+                                    th scope="col" { "NameID format" }
+                                    th scope="col" { "State" }
+                                }
+                            }
+                            tbody {
+                                @for i in &list.items {
+                                    tr {
+                                        (object_cell(&i.name, &i.entity_id))
+                                        td class="id-id" { (i.sso_url) }
+                                        td class="id-id" { (i.sso_binding) }
+                                        td class="id-id" { (i.name_id_format) }
+                                        td { (enabled_badge(i.enabled)) }
+                                    }
+                                }
+                            }
+                        }
+                    }))
+                }
+            };
+            identity_page_body(title, lede, "saml-idps", &counts, body)
+        }
+    };
+    Ok(Html(page(title, content)).into_response())
+}
+
+async fn identity_attribute_maps(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    if let Some(resp) = identity_denied(&st, &headers) {
+        return Ok(resp);
+    }
+    let data = IdentityData::load(&st.admin_api);
+    let counts = data.counts();
+    let title = "Attribute maps";
+    let lede = "Claim mappings the bridge applies when converting between OIDC and SAML.";
+    let content = match data.attribute_maps {
+        Err(err) => identity_error_body(
+            title,
+            lede,
+            "attribute-maps",
+            "/identity/attribute-maps",
+            &st.admin_api,
+            &counts,
+            &err,
+        ),
+        Ok(list) => {
+            let mappings: usize = list.items.iter().map(|m| m.mappings.len()).sum();
+            let body = html! {
+                (summary_strip(&[
+                    ("Maps", list.total.to_string(), ""),
+                    ("Mappings", mappings.to_string(), ""),
+                ]))
+                @if list.items.is_empty() {
+                    p .empty { "No attribute maps are registered with the admin API." }
+                } @else {
+                    (table_scroll(html! {
+                        table class="id-table" {
+                            thead {
+                                tr {
+                                    th scope="col" { "Map" }
+                                    th scope="col" { "Description" }
+                                    th scope="col" class="num" { "Mappings" }
+                                }
+                            }
+                            tbody {
+                                @for m in &list.items {
+                                    tr {
+                                        (object_cell(&m.name, &m.id))
+                                        td { (m.description.as_deref().unwrap_or("—")) }
+                                        td .num { (m.mappings.len()) }
+                                    }
+                                }
+                            }
+                        }
+                    }))
+                }
+            };
+            identity_page_body(title, lede, "attribute-maps", &counts, body)
+        }
+    };
+    Ok(Html(page(title, content)).into_response())
+}
+
+async fn identity_bridge_routes(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    if let Some(resp) = identity_denied(&st, &headers) {
+        return Ok(resp);
+    }
+    let data = IdentityData::load(&st.admin_api);
+    let counts = data.counts();
+    let title = "Bridge routes";
+    let lede = "Protocol bridge routes: which source is translated into which target, and with what map.";
+    let content = match data.bridge_routes {
+        Err(err) => identity_error_body(
+            title,
+            lede,
+            "bridge-routes",
+            "/identity/bridge-routes",
+            &st.admin_api,
+            &counts,
+            &err,
+        ),
+        Ok(list) => {
+            let enabled = list.items.iter().filter(|r| r.enabled).count();
+            let drafts = list.items.iter().filter(|r| r.is_draft).count();
+            let body = html! {
+                (summary_strip(&[
+                    ("Enabled", enabled.to_string(), ""),
+                    ("Draft", drafts.to_string(), ""),
+                    ("Total", list.total.to_string(), ""),
+                ]))
+                @if list.items.is_empty() {
+                    p .empty { "No bridge routes are registered with the admin API." }
+                } @else {
+                    (table_scroll(html! {
+                        table class="id-table" {
+                            thead {
+                                tr {
+                                    th scope="col" { "Route" }
+                                    th scope="col" { "Protocol" }
+                                    th scope="col" { "Source ▸ Target" }
+                                    th scope="col" { "Attribute map" }
+                                    th scope="col" { "State" }
+                                }
+                            }
+                            tbody {
+                                @for r in &list.items {
+                                    tr {
+                                        (object_cell(&r.name, &r.id))
+                                        td {
+                                            (protocol_pair(&r.source_protocol, &r.target_protocol))
+                                        }
+                                        td class="id-id" {
+                                            (r.source_id) " ▸ " (r.target_id)
+                                        }
+                                        td class="id-id" {
+                                            (r.attribute_map_id.as_deref().unwrap_or("—"))
+                                        }
+                                        td { (route_state_badge(r.enabled, r.is_draft)) }
+                                    }
+                                }
+                            }
+                        }
+                    }))
+                }
+            };
+            identity_page_body(title, lede, "bridge-routes", &counts, body)
+        }
+    };
+    Ok(Html(page(title, content)).into_response())
+}
+
+async fn identity_sessions(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    if let Some(resp) = identity_denied(&st, &headers) {
+        return Ok(resp);
+    }
+    let data = IdentityData::load(&st.admin_api);
+    let counts = data.counts();
+    let title = "Sessions";
+    let lede = "Bridge sessions reported by the gateway admin API, active and historical.";
+    let content = match data.sessions {
+        Err(err) => identity_error_body(
+            title,
+            lede,
+            "sessions",
+            "/identity/sessions",
+            &st.admin_api,
+            &counts,
+            &err,
+        ),
+        Ok(list) => {
+            let active = list.items.iter().filter(|s| s.is_active).count();
+            let body = html! {
+                (summary_strip(&[
+                    ("Active", active.to_string(), ""),
+                    ("Total", list.total.to_string(), ""),
+                ]))
+                @if list.items.is_empty() {
+                    p .empty { "No sessions are recorded by the admin API." }
+                } @else {
+                    (table_scroll(html! {
+                        table class="id-table" {
+                            thead {
+                                tr {
+                                    th scope="col" { "Session" }
+                                    th scope="col" { "Protocol" }
+                                    th scope="col" { "Expires" }
+                                    th scope="col" { "State" }
+                                }
+                            }
+                            tbody {
+                                @for s in &list.items {
+                                    tr {
+                                        td class="id-obj" {
+                                            span class="id-obj-name mono" { (s.source_user) }
+                                            span class="id-obj-id" { (s.correlation_id) }
+                                        }
+                                        td {
+                                            (protocol_pair(&s.source_protocol, &s.target_protocol))
+                                        }
+                                        td class="mono id-nowrap" { (s.expires_at) }
+                                        td { (active_badge(s.is_active)) }
+                                    }
+                                }
+                            }
+                        }
+                    }))
+                }
+            };
+            identity_page_body(title, lede, "sessions", &counts, body)
+        }
+    };
+    Ok(Html(page(title, content)).into_response())
+}
+
+async fn identity_monitoring(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    if let Some(resp) = identity_denied(&st, &headers) {
+        return Ok(resp);
+    }
+    let data = IdentityData::load(&st.admin_api);
+    let counts = data.counts();
+    let title = "Identity monitoring";
+    let lede = "IdP health, authentication rate and bridge traffic, as reported by the gateway admin API.";
+    let monitoring = MonitoringData::load(&st.admin_api);
+    let (health, auth, traffic) = match (
+        &monitoring.idp_health,
+        &monitoring.auth_rate,
+        &monitoring.bridge_traffic,
+    ) {
+        (Ok(h), Ok(a), Ok(t)) => (h, a, t),
+        (Err(err), _, _) | (_, Err(err), _) | (_, _, Err(err)) => {
+            let body = identity_error_body(
+                title,
+                lede,
+                "monitoring",
+                "/identity/monitoring",
+                &st.admin_api,
+                &counts,
+                err,
+            );
+            return Ok(Html(page(title, body)).into_response());
+        }
+    };
+    let last = auth.items.last();
+    let body = html! {
+        (summary_strip(&[
+            (
+                "Requests / s",
+                last.map(|p| format!("{:.2}", p.requests_per_sec))
+                    .unwrap_or_else(|| "—".to_string()),
+                "last sample",
+            ),
+            (
+                "Success %",
+                last.map(|p| format!("{:.1}", p.success_rate))
+                    .unwrap_or_else(|| "—".to_string()),
+                "last sample",
+            ),
+            (
+                "Error %",
+                last.map(|p| format!("{:.1}", p.error_rate))
+                    .unwrap_or_else(|| "—".to_string()),
+                "last sample",
+            ),
+            ("Bridge sessions", format!("{:.0}", traffic.total), ""),
+        ]))
+        @if health.items.is_empty() && auth.items.is_empty() && traffic.total == 0.0 {
+            p .empty { "No monitoring data is reported by the admin API." }
+        } @else {
+            (idp_health_section(&health.items, counts.saml_idps))
+            h2 class="id-sec" { "Auth rate" }
+            @if auth.items.is_empty() {
+                p .empty { "No auth-rate samples were returned by the admin API." }
+            } @else {
+                (table_scroll(html! {
+                    table class="id-table" {
+                        thead {
+                            tr {
+                                th scope="col" { "Timestamp" }
+                                th scope="col" class="num" { "Requests/s" }
+                                th scope="col" class="num" { "Success %" }
+                                th scope="col" class="num" { "Error %" }
+                            }
+                        }
+                        tbody {
+                            @for p in &auth.items {
+                                tr {
+                                    td class="id-id" { (p.timestamp) }
+                                    td .num { (format!("{:.2}", p.requests_per_sec)) }
+                                    td .num { (format!("{:.1}", p.success_rate)) }
+                                    td .num { (format!("{:.1}", p.error_rate)) }
+                                }
+                            }
+                        }
+                    }
+                }))
+            }
+            h2 class="id-sec" { "Bridge traffic" }
+            (table_scroll(html! {
+                table class="id-table id-table-slim" {
+                    thead {
+                        tr {
+                            th scope="col" { "Direction" }
+                            th scope="col" class="num" { "Sessions" }
+                        }
+                    }
+                    tbody {
+                        tr {
+                            td { (protocol_pair("saml", "oidc")) }
+                            td .num { (format!("{:.0}", traffic.saml_to_oidc)) }
+                        }
+                        tr {
+                            td { (protocol_pair("oidc", "saml")) }
+                            td .num { (format!("{:.0}", traffic.oidc_to_saml)) }
+                        }
+                        tr {
+                            td { (protocol_pair("wsfed", "oidc")) }
+                            td .num { (format!("{:.0}", traffic.wsfed_to_oidc)) }
+                        }
+                        tr {
+                            td { (protocol_pair("oidc", "wsfed")) }
+                            td .num { (format!("{:.0}", traffic.oidc_to_wsfed)) }
+                        }
+                        tr {
+                            td { "Total" }
+                            td .num { (format!("{:.0}", traffic.total)) }
+                        }
+                    }
+                }
+            }))
+        }
+    };
+    let with_page = identity_page_body(title, lede, "monitoring", &counts, body);
+    Ok(Html(page(title, with_page)).into_response())
+}
 
 // -------------------------------------------------------------- releases ----
 
@@ -3013,11 +4255,14 @@ pub async fn serve(db_path: &PathBuf, addr: &str) -> Result<(), Box<dyn std::err
     let store = Store::open(db_path)?;
     let target = Target::from_env();
     eprintln!("deploy target: {}", target.describe());
+    let admin_api = AdminApi::from_env();
+    eprintln!("identity admin API: {}", admin_api.describe());
     let relations = { Relations::load(store.conn())? };
     let state = Arc::new(AppState {
         store: Mutex::new(store),
         target,
         relations: Mutex::new(relations),
+        admin_api,
     });
     seed_authz(&state);
     let app = router(state);
@@ -3054,6 +4299,8 @@ mod tests {
     fn route_families_are_low_cardinality() {
         assert_eq!(route_family("/apis/pet-store"), "api-detail");
         assert_eq!(route_family("/apis/other"), "api-detail");
+        assert_eq!(route_family("/identity/clients"), "identity");
+        assert_eq!(route_family("/identity"), "identity");
         assert_eq!(route_family("/"), "home");
     }
 
@@ -3102,6 +4349,130 @@ mod tests {
         assert_eq!(r.status, "published");
         assert_eq!(r.routes, 0);
     }
+
+    #[test]
+    fn identity_counts_cover_known_sections_and_report_unknown_as_none() {
+        let none = IdentityCounts::default();
+        assert_eq!(none.get("overview"), None);
+        assert_eq!(none.get("clients"), None);
+        assert_eq!(none.get("nope"), None);
+
+        let some = IdentityCounts {
+            clients: Some(2),
+            saml_sps: Some(3),
+            saml_idps: Some(1),
+            attribute_maps: Some(4),
+            bridge_routes: Some(5),
+            sessions: Some(6),
+        };
+        assert_eq!(some.get("overview"), None, "the overview has no honest total");
+        assert_eq!(some.get("clients"), Some(2));
+        assert_eq!(some.get("saml-sps"), Some(3));
+        assert_eq!(some.get("saml-idps"), Some(1));
+        assert_eq!(some.get("attribute-maps"), Some(4));
+        assert_eq!(some.get("bridge-routes"), Some(5));
+        assert_eq!(some.get("sessions"), Some(6));
+        assert_eq!(some.get("nope"), None);
+        assert_eq!(count_label(None), "—");
+        assert_eq!(count_label(Some(7)), "7");
+    }
+
+    #[test]
+    fn identity_helpers_map_hosts_health_states_and_badges() {
+        assert_eq!(first_host("https://pets.example/callback"), "pets.example");
+        assert_eq!(first_host("https://pets.example:8443/callback"), "pets.example");
+        assert_eq!(first_host("pets.example/path"), "pets.example");
+        assert_eq!(first_host(""), "");
+        assert!(redirect_summary(&[]).into_string().contains("—"));
+        assert!(
+            redirect_summary(&["https://one.example/a".to_string()])
+                .into_string()
+                .contains("one.example")
+        );
+
+        for (status, level) in [
+            ("healthy", "ok"),
+            ("OK", "ok"),
+            ("up", "ok"),
+            ("degraded", "warn"),
+            ("warning", "warn"),
+            ("unknown", "warn"),
+            ("disabled", "warn"),
+            ("unhealthy", "bad"),
+            ("down", "bad"),
+            ("error", "bad"),
+            ("failed", "bad"),
+            ("mystery", ""),
+        ] {
+            assert_eq!(health_level(status), level, "{status}");
+        }
+        assert!(health_badge("healthy").into_string().contains("id-pill id-pill-ok"));
+        assert!(health_badge("mystery").into_string().contains("id-pill id-pill-off"));
+
+        assert!(enabled_badge(true).into_string().contains("id-pill-ok"));
+        assert!(enabled_badge(false).into_string().contains("id-pill-warn"));
+        assert!(route_state_badge(false, true).into_string().contains("draft"));
+        assert!(route_state_badge(true, false).into_string().contains("id-pill-ok"));
+        assert!(route_state_badge(false, false).into_string().contains("disabled"));
+        assert!(active_badge(true).into_string().contains("active"));
+        let inactive = active_badge(false).into_string();
+        assert!(inactive.contains("inactive"));
+        assert!(inactive.contains("id-pill-off"), "an ended session is neutral: {inactive}");
+        assert!(!inactive.contains("id-pill-bad"), "an ended session is never red: {inactive}");
+
+        assert_eq!(protocol_label("saml"), "SAML");
+        assert_eq!(protocol_label("OIDC"), "OIDC");
+        assert_eq!(protocol_label("wsfed"), "WS-Fed");
+        assert_eq!(protocol_label(""), "—");
+        assert_eq!(protocol_label("custom"), "custom");
+        let pair = protocol_pair("saml", "oidc").into_string();
+        assert!(pair.contains(">SAML<"), "{pair}");
+        assert!(pair.contains(">OIDC<"), "{pair}");
+        assert!(pair.contains("▸"), "{pair}");
+
+        let cell = object_cell("Pets SP", "sp-pets").into_string();
+        assert!(cell.contains("id-obj-name"), "{cell}");
+        assert!(cell.contains("id-obj-id"), "{cell}");
+        assert!(cell.contains("sp-pets"), "{cell}");
+        assert!(object_cell("", "").into_string().contains("—"));
+        assert!(id_dot("ok").into_string().contains("id-dot-ok"));
+        assert!(id_dot("").into_string().contains("id-dot-off"));
+
+        assert_eq!(
+            idp_health_reconciliation(3, Some(2)),
+            "3 IdPs reported by health checks — 2 registered as SAML IdPs"
+        );
+        assert_eq!(
+            idp_health_reconciliation(1, Some(1)),
+            "1 IdP reported by health checks — 1 registered as SAML IdP"
+        );
+        assert_eq!(idp_health_reconciliation(2, None), "2 IdPs reported by health checks");
+
+        let empty_graph = trust_graph(&[], &[], &[], &[], None).into_string();
+        assert!(empty_graph.contains("0 health-checked"), "{empty_graph}");
+        assert!(empty_graph.contains("No bridge routes are registered."), "{empty_graph}");
+
+        assert!(!section_has_count("overview"), "the overview is a map, not a list");
+        assert!(!section_has_count("monitoring"), "monitoring is a view, not a list");
+        for key in ["clients", "saml-sps", "saml-idps", "attribute-maps", "bridge-routes", "sessions"] {
+            assert!(section_has_count(key), "{key} has a count");
+        }
+    }
+
+    #[test]
+    fn identity_styles_keep_the_rail_strip_and_accessibility_rules() {
+        assert!(STYLE.contains("--amber-ink:#8a4f00"), "scoped amber ink token");
+        assert!(STYLE.contains(".id-rail{display:none}"), "rail hidden below 1100 px");
+        assert!(STYLE.contains("@media(min-width:1100px)"), "rail breakpoint");
+        assert!(STYLE.contains(".id-rail-item.active"), "active rail marker");
+        assert!(STYLE.contains(".id-strip{display:grid"), "strip is a grid");
+        assert!(STYLE.contains(".id-table th.num"), "numeric headers align right");
+        assert!(STYLE.contains(".id-pill-ok"), "status pill colour classes");
+        assert!(STYLE.contains(".id-hop::before"), "trust graph mono connectors");
+        assert!(STYLE.contains(":focus-visible"), "focus-visible rules exist");
+        assert!(STYLE.contains(".tab:hover"), "tab hover rule exists");
+        assert!(STYLE.contains("@media(max-width:1240px)"), "header wraps before it overflows");
+    }
 }
 
 /// In-process HTTP tests: the whole axum router driven through `tower::ServiceExt::oneshot` on an
@@ -3113,6 +4484,10 @@ mod http_tests {
     use axum::body::Body;
     use axum::http::{Method, Request};
     use http_body_util::BodyExt;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
     use tower::ServiceExt;
 
     struct Harness {
@@ -3130,6 +4505,15 @@ mod http_tests {
     }
 
     fn harness() -> Harness {
+        harness_with_admin(AdminApi::new(
+            "http://127.0.0.1:9",
+            Some("test-token".to_string()),
+            None,
+            None,
+        ))
+    }
+
+    fn harness_with_admin(admin_api: AdminApi) -> Harness {
         let dir = temp_dir();
         let store = Store::open_in_memory().expect("in-memory store");
         let relations = Relations::load(store.conn()).expect("relations");
@@ -3137,6 +4521,7 @@ mod http_tests {
             store: Mutex::new(store),
             target: Target::File { dir: dir.clone() },
             relations: Mutex::new(relations),
+            admin_api,
         });
         seed_authz(&state);
         seed_authz(&state); // idempotent: second call must not add a second admin
@@ -4169,5 +5554,725 @@ mod http_tests {
         }
         task.abort();
         assert!(got.contains("200 OK"), "GET /health on the served socket: {got:?}");
+    }
+
+    // ---------------------------------------------------------- identity ----
+
+    #[derive(Clone, Copy, Debug)]
+    enum FakeAdminMode {
+        Populated,
+        Empty,
+        Http500,
+    }
+
+    /// A loopback fake of the gateway admin API. It answers any number of requests until dropped,
+    /// so the identity pages can fetch the sub-nav counts and their own list in one test.
+    struct FakeAdmin {
+        url: String,
+        requests: Arc<Mutex<Vec<String>>>,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    /// Read one HTTP request off a blocking socket: the header block up to `\r\n\r\n`, plus a
+    /// `Content-Length` body when there is one.
+    ///
+    /// Leaving the accepted socket non-blocking is a race, not a speed-up: on macOS the accepted
+    /// socket can inherit the listener's `O_NONBLOCK`, the first read then returns `WouldBlock`
+    /// before the client's bytes land, and a reply written on a close-with-unread-data sends the
+    /// client an RST ("Connection reset by peer") instead of an answer.
+    fn read_http_request(sock: &mut std::net::TcpStream) -> Vec<u8> {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            match sock.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                        let len: usize = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("Content-Length: "))
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(0);
+                        if buf.len() >= pos + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                Err(ref e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        buf
+    }
+
+    impl FakeAdmin {
+        fn start(mode: FakeAdminMode) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake admin");
+            let port = listener.local_addr().unwrap().port();
+            listener.set_nonblocking(true).expect("nonblocking");
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let reqs = requests.clone();
+            let stop_thread = stop.clone();
+            let handle = std::thread::spawn(move || {
+                while !stop_thread.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut sock, _)) => {
+                            let _ = sock.set_nonblocking(false);
+                            let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
+                            let buf = read_http_request(&mut sock);
+                            let req = String::from_utf8_lossy(&buf).to_string();
+                            let path = req
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/")
+                                .to_string();
+                            reqs.lock().unwrap().push(req);
+                            let (status, body) = fake_admin_response(mode, &path);
+                            let reply = format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = sock.write_all(reply.as_bytes());
+                            let _ = sock.flush();
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => {
+                            // A queued connection aborted before accept is not a reason to stop
+                            // serving the rest of the run.
+                            if stop_thread.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                    }
+                }
+            });
+            Self {
+                url: format!("http://127.0.0.1:{port}"),
+                requests,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn url(&self) -> String {
+            self.url.clone()
+        }
+
+        fn requests(&self) -> Vec<String> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for FakeAdmin {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn fake_json(data: serde_json::Value, total: usize) -> String {
+        serde_json::json!({"data": data, "total": total, "offset": 0, "limit": 100}).to_string()
+    }
+
+    fn fake_admin_response(mode: FakeAdminMode, path: &str) -> (u16, String) {
+        if matches!(mode, FakeAdminMode::Http500) {
+            return (500, serde_json::json!({"error": "admin exploded"}).to_string());
+        }
+        let empty = matches!(mode, FakeAdminMode::Empty);
+        let body = match path {
+            "/api/admin/login" => {
+                serde_json::json!({"token": "fake-jwt", "admin_id": "admin-001"}).to_string()
+            }
+            "/api/admin/identity/clients" if empty => fake_json(serde_json::json!([]), 0),
+            "/api/admin/identity/clients" => fake_json(
+                serde_json::json!([
+                    {
+                        "id": "client-pets",
+                        "tenant_id": "default",
+                        "client_name": "Pet Portal",
+                        "redirect_uris": ["https://pets.example/callback"],
+                        "grant_types": ["authorization_code", "refresh_token"],
+                        "enabled": true
+                    },
+                    {
+                        "id": "client-legacy",
+                        "tenant_id": "default",
+                        "client_name": "Legacy Portal",
+                        "redirect_uris": [],
+                        "grant_types": [],
+                        "enabled": false
+                    }
+                ]),
+                2,
+            ),
+            "/api/admin/identity/saml/sps" if empty => fake_json(serde_json::json!([]), 0),
+            "/api/admin/identity/saml/sps" => fake_json(
+                serde_json::json!([
+                    {
+                        "id": "sp-pets",
+                        "tenant_id": "default",
+                        "entity_id": "https://sp.example/metadata",
+                        "name": "Pets SP",
+                        "acs_url": "https://sp.example/acs",
+                        "acs_binding": "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST",
+                        "name_id_format": "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress",
+                        "enabled": true
+                    },
+                    {
+                        "id": "sp-legacy",
+                        "tenant_id": "default",
+                        "entity_id": "https://legacy.example/metadata",
+                        "name": "Legacy SP",
+                        "acs_url": "https://legacy.example/acs",
+                        "acs_binding": "HTTP-POST",
+                        "name_id_format": "persistent",
+                        "enabled": false
+                    }
+                ]),
+                2,
+            ),
+            "/api/admin/identity/saml/idps" if empty => fake_json(serde_json::json!([]), 0),
+            "/api/admin/identity/saml/idps" => fake_json(
+                serde_json::json!([
+                    {
+                        "id": "idp-corp",
+                        "tenant_id": "default",
+                        "entity_id": "https://idp.example/metadata",
+                        "name": "Corp IdP",
+                        "sso_url": "https://idp.example/sso",
+                        "sso_binding": "HTTP-Redirect",
+                        "name_id_format": "emailAddress",
+                        "enabled": true
+                    },
+                    {
+                        "id": "idp-backup",
+                        "tenant_id": "default",
+                        "entity_id": "https://backup-idp.example/metadata",
+                        "name": "Backup IdP",
+                        "sso_url": "https://backup-idp.example/sso",
+                        "sso_binding": "HTTP-Redirect",
+                        "name_id_format": "persistent",
+                        "enabled": false
+                    }
+                ]),
+                2,
+            ),
+            "/api/admin/identity/bridge/attribute-maps" if empty => {
+                fake_json(serde_json::json!([]), 0)
+            }
+            "/api/admin/identity/bridge/attribute-maps" => fake_json(
+                serde_json::json!([
+                    {
+                        "id": "am-1",
+                        "tenant_id": "default",
+                        "name": "Pet Claims",
+                        "description": "Map SAML attributes to OIDC claims",
+                        "mappings": [
+                            {"source_attribute": "mail", "target_claim": "email"},
+                            {"source_attribute": "uid", "target_claim": "sub"}
+                        ]
+                    }
+                ]),
+                1,
+            ),
+            "/api/admin/identity/bridge/routes" if empty => fake_json(serde_json::json!([]), 0),
+            "/api/admin/identity/bridge/routes" => fake_json(
+                serde_json::json!([
+                    {
+                        "id": "route-1",
+                        "tenant_id": "default",
+                        "name": "SAML to OIDC",
+                        "source_protocol": "saml",
+                        "target_protocol": "oidc",
+                        "source_id": "sp-pets",
+                        "target_id": "client-pets",
+                        "attribute_map_id": "am-1",
+                        "enabled": true,
+                        "is_draft": false
+                    },
+                    {
+                        "id": "route-2",
+                        "tenant_id": "default",
+                        "name": "Draft OIDC to SAML",
+                        "source_protocol": "oidc",
+                        "target_protocol": "saml",
+                        "source_id": "client-pets",
+                        "target_id": "sp-pets",
+                        "attribute_map_id": null,
+                        "enabled": false,
+                        "is_draft": true
+                    }
+                ]),
+                2,
+            ),
+            "/api/admin/identity/sessions" if empty => fake_json(serde_json::json!([]), 0),
+            "/api/admin/identity/sessions" => fake_json(
+                serde_json::json!([
+                    {
+                        "id": "sess-1",
+                        "tenant_id": "default",
+                        "correlation_id": "corr-1234",
+                        "source_protocol": "saml",
+                        "target_protocol": "oidc",
+                        "source_user": "alice@example.com",
+                        "expires_at": "2026-12-23T13:00:00Z",
+                        "is_active": true
+                    },
+                    {
+                        "id": "sess-2",
+                        "tenant_id": "default",
+                        "correlation_id": "corr-5678",
+                        "source_protocol": "oidc",
+                        "target_protocol": "saml",
+                        "source_user": "bob@example.com",
+                        "expires_at": "2026-12-23T13:00:00Z",
+                        "is_active": false
+                    }
+                ]),
+                2,
+            ),
+            "/api/admin/monitoring/idp-health" if empty => serde_json::json!([]).to_string(),
+            "/api/admin/monitoring/idp-health" => serde_json::json!([
+                {
+                    "id": "idp-corp",
+                    "name": "Corp IdP",
+                    "entity_id": "https://idp.example/metadata",
+                    "sso_url": "https://idp.example/sso",
+                    "binding": "HTTP-Redirect",
+                    "enabled": true,
+                    "status": "healthy",
+                    "error_count": 0,
+                    "last_seen": null,
+                    "avg_latency_ms": 12.0
+                },
+                {
+                    "id": "idp-backup",
+                    "name": "Backup IdP",
+                    "entity_id": "https://backup-idp.example/metadata",
+                    "sso_url": "https://backup-idp.example/sso",
+                    "binding": "HTTP-Redirect",
+                    "enabled": false,
+                    "status": "degraded",
+                    "error_count": 3,
+                    "last_seen": null,
+                    "avg_latency_ms": 48.0
+                },
+                {
+                    "id": "idp-new",
+                    "name": "No Metrics IdP",
+                    "entity_id": "https://new-idp.example/metadata",
+                    "sso_url": "https://new-idp.example/sso",
+                    "binding": "HTTP-Redirect",
+                    "enabled": true,
+                    "status": "unknown",
+                    "error_count": 0,
+                    "last_seen": null
+                }
+            ])
+            .to_string(),
+            "/api/admin/monitoring/auth-rate" if empty => serde_json::json!([]).to_string(),
+            "/api/admin/monitoring/auth-rate" => serde_json::json!([
+                {
+                    "timestamp": "2026-12-23T11:50:00Z",
+                    "requests_per_sec": 1.0,
+                    "success_rate": 99.0,
+                    "error_rate": 1.0
+                },
+                {
+                    "timestamp": "2026-12-23T12:00:00Z",
+                    "requests_per_sec": 1.5,
+                    "success_rate": 99.5,
+                    "error_rate": 0.5
+                }
+            ])
+            .to_string(),
+            "/api/admin/monitoring/bridge-traffic" if empty => serde_json::json!({
+                "saml_to_oidc": 0, "oidc_to_saml": 0, "wsfed_to_oidc": 0,
+                "oidc_to_wsfed": 0, "total": 0
+            })
+            .to_string(),
+            "/api/admin/monitoring/bridge-traffic" => serde_json::json!({
+                "saml_to_oidc": 2, "oidc_to_saml": 1, "wsfed_to_oidc": 0,
+                "oidc_to_wsfed": 0, "total": 3
+            })
+            .to_string(),
+            _ => return (404, serde_json::json!({"error": "not found"}).to_string()),
+        };
+        (200, body)
+    }
+
+    const IDENTITY_PATHS: [&str; 8] = [
+        "/identity",
+        "/identity/clients",
+        "/identity/saml-sps",
+        "/identity/saml-idps",
+        "/identity/attribute-maps",
+        "/identity/bridge-routes",
+        "/identity/sessions",
+        "/identity/monitoring",
+    ];
+
+    fn identity_harness(mode: FakeAdminMode) -> (FakeAdmin, Harness) {
+        let fake = FakeAdmin::start(mode);
+        let admin = AdminApi::new(
+            fake.url(),
+            Some("test-token".to_string()),
+            None,
+            None,
+        );
+        let h = harness_with_admin(admin);
+        (fake, h)
+    }
+
+    #[tokio::test]
+    async fn identity_pages_render_populated_rows_and_counts() {
+        let (_fake, h) = identity_harness(FakeAdminMode::Populated);
+        let cookie = login(&h.app).await;
+
+        let (st, _, page) = send(&h.app, get("/identity", &cookie)).await;
+        assert_eq!(st, StatusCode::OK, "overview: {page}");
+        assert!(page.contains("Corp IdP"), "overview health row: {page}");
+        assert!(
+            page.contains("class=\"id-card-num\">1/2</span>"),
+            "clients enabled/total on the overview: {page}"
+        );
+        assert!(page.contains("class=\"tabs id-tabs\""), "identity tabs on the overview: {page}");
+        assert!(page.contains("class=\"id-rail\""), "desktop rail on the overview: {page}");
+        assert!(page.contains("class=\"id-graph\""), "trust graph on the overview: {page}");
+        assert!(page.contains("class=\"id-hop\""), "a bridge route hop in the graph: {page}");
+        assert!(
+            page.contains("3 IdPs reported by health checks — 2 registered as SAML IdPs"),
+            "IdP health reconciles with the SAML IdP count: {page}"
+        );
+        assert!(
+            !page.contains("class=\"count\">11"),
+            "the overview badge must not sum six unrelated sections: {page}"
+        );
+
+        let (st, _, page) = send(&h.app, get("/identity/clients", &cookie)).await;
+        assert_eq!(st, StatusCode::OK, "clients: {page}");
+        assert!(page.contains("Pet Portal"), "{page}");
+        assert!(page.contains("Legacy Portal"), "{page}");
+        assert!(page.contains("pets.example"), "the first redirect host is shown: {page}");
+        assert!(page.contains("class=\"id-card-num\">2</span>"), "clients total: {page}");
+        assert!(page.contains("class=\"count\">2</span>"), "tab count: {page}");
+        assert!(page.contains("class=\"id-obj-name\">Pet Portal</span>"), "object cell: {page}");
+        assert!(page.contains("class=\"id-obj-id\">client-pets</span>"), "id under the name: {page}");
+
+        let (st, _, page) = send(&h.app, get("/identity/saml-sps", &cookie)).await;
+        assert_eq!(st, StatusCode::OK, "saml sps: {page}");
+        assert!(page.contains("Pets SP"), "{page}");
+        assert!(page.contains("https://sp.example/metadata"), "{page}");
+        assert!(page.contains("class=\"id-card-num\">2</span>"), "SP total: {page}");
+
+        let (st, _, page) = send(&h.app, get("/identity/saml-idps", &cookie)).await;
+        assert_eq!(st, StatusCode::OK, "saml idps: {page}");
+        assert!(page.contains("Corp IdP"), "{page}");
+        assert!(page.contains("https://idp.example/sso"), "{page}");
+        assert!(page.contains("class=\"id-card-num\">2</span>"), "IdP total: {page}");
+
+        let (st, _, page) = send(&h.app, get("/identity/attribute-maps", &cookie)).await;
+        assert_eq!(st, StatusCode::OK, "attribute maps: {page}");
+        assert!(page.contains("Pet Claims"), "{page}");
+        assert!(page.contains("Map SAML attributes to OIDC claims"), "{page}");
+        assert!(page.contains("class=\"id-card-num\">2</span>"), "mappings total: {page}");
+        assert!(
+            page.contains("<th scope=\"col\" class=\"num\">Mappings</th>"),
+            "the numeric header sits over its values: {page}"
+        );
+
+        let (st, _, page) = send(&h.app, get("/identity/bridge-routes", &cookie)).await;
+        assert_eq!(st, StatusCode::OK, "bridge routes: {page}");
+        assert!(page.contains("SAML to OIDC"), "{page}");
+        assert!(page.contains("Draft OIDC to SAML"), "{page}");
+        assert!(page.contains("am-1"), "{page}");
+        assert!(page.contains(">SAML<") && page.contains(">OIDC<"), "protocol pills: {page}");
+        assert!(page.contains("id-proto-sep"), "protocol pill pair separator: {page}");
+        assert!(page.contains("class=\"id-card-num\">2</span>"), "route total: {page}");
+
+        let (st, _, page) = send(&h.app, get("/identity/sessions", &cookie)).await;
+        assert_eq!(st, StatusCode::OK, "sessions: {page}");
+        assert!(page.contains("alice@example.com"), "{page}");
+        assert!(page.contains("corr-1234"), "{page}");
+        assert!(page.contains("inactive"), "{page}");
+        assert!(page.contains("class=\"id-card-num\">2</span>"), "session total: {page}");
+
+        let (st, _, page) = send(&h.app, get("/identity/monitoring", &cookie)).await;
+        assert_eq!(st, StatusCode::OK, "monitoring: {page}");
+        assert!(page.contains("Corp IdP"), "{page}");
+        assert!(page.contains("healthy"), "{page}");
+        assert!(page.contains("No Metrics IdP"), "{page}");
+        assert!(page.contains("12 ms"), "latency: {page}");
+        assert!(page.contains("1.50"), "last requests/s: {page}");
+        assert!(page.contains("99.5"), "last success rate: {page}");
+        assert!(page.contains(">SAML<") && page.contains(">OIDC<"), "bridge traffic pills: {page}");
+        assert!(page.contains("class=\"id-card-num\">3</span>"), "bridge total: {page}");
+        assert!(
+            page.contains("<th scope=\"col\" class=\"num\">"),
+            "numeric headers align with their cells: {page}"
+        );
+    }
+
+    #[tokio::test]
+    async fn identity_navigation_renders_rail_tabs_and_aria_current() {
+        let (_fake, h) = identity_harness(FakeAdminMode::Populated);
+        let cookie = login(&h.app).await;
+        for (path, active_href) in [
+            ("/identity", "/identity"),
+            ("/identity/clients", "/identity/clients"),
+            ("/identity/saml-sps", "/identity/saml-sps"),
+            ("/identity/saml-idps", "/identity/saml-idps"),
+            ("/identity/attribute-maps", "/identity/attribute-maps"),
+            ("/identity/bridge-routes", "/identity/bridge-routes"),
+            ("/identity/sessions", "/identity/sessions"),
+            ("/identity/monitoring", "/identity/monitoring"),
+        ] {
+            let (st, _, page) = send(&h.app, get(path, &cookie)).await;
+            assert_eq!(st, StatusCode::OK, "{path}: {page}");
+            assert!(page.contains("class=\"id-rail\""), "{path} lost the rail: {page}");
+            assert!(page.contains("class=\"tabs id-tabs\""), "{path} lost the tabs: {page}");
+            assert_eq!(
+                page.matches("aria-current=\"page\"").count(),
+                2,
+                "{path} marks the active rail item and the active tab: {page}"
+            );
+            assert!(
+                page.contains(&format!("href=\"{active_href}\" aria-current=\"page\"")),
+                "{path} marks the wrong section as current: {page}"
+            );
+            assert!(
+                !page.contains("Overview <span class=\"count\""),
+                "{path}: the overview tab carries no sum: {page}"
+            );
+            assert!(
+                !page.contains("Monitoring <span class=\"count\""),
+                "{path}: monitoring is a view, not a counted list: {page}"
+            );
+            assert!(
+                page.contains("SAML SPs <span class=\"count\">2</span>"),
+                "{path}: counted sections keep their badge: {page}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn identity_tables_mark_every_header_as_a_column() {
+        let (_fake, h) = identity_harness(FakeAdminMode::Populated);
+        let cookie = login(&h.app).await;
+        for path in IDENTITY_PATHS {
+            let (st, _, page) = send(&h.app, get(path, &cookie)).await;
+            assert_eq!(st, StatusCode::OK, "{path}: {page}");
+            let headers = page.matches("<th ").count();
+            assert!(headers > 0, "{path} has table headers: {page}");
+            assert_eq!(
+                headers,
+                page.matches("<th scope=\"col\"").count(),
+                "{path}: every th carries scope=col: {page}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn identity_sessions_never_paint_an_inactive_session_red() {
+        let (_fake, h) = identity_harness(FakeAdminMode::Populated);
+        let cookie = login(&h.app).await;
+        let (st, _, page) = send(&h.app, get("/identity/sessions", &cookie)).await;
+        assert_eq!(st, StatusCode::OK, "{page}");
+        assert!(
+            page.contains("<span class=\"id-pill id-pill-off\">inactive</span>"),
+            "an ended session is neutral: {page}"
+        );
+        assert!(!page.contains("id-pill-bad"), "no red pill on the sessions page: {page}");
+        assert!(!page.contains("badge err"), "no red badge on the sessions page: {page}");
+    }
+
+    #[tokio::test]
+    async fn identity_pages_render_named_empty_messages() {
+        let (_fake, h) = identity_harness(FakeAdminMode::Empty);
+        let cookie = login(&h.app).await;
+        for (path, message) in [
+            ("/identity", "No identity objects are registered with the admin API."),
+            ("/identity/clients", "No OIDC clients are registered with the admin API."),
+            (
+                "/identity/saml-sps",
+                "No SAML service providers are registered with the admin API.",
+            ),
+            (
+                "/identity/saml-idps",
+                "No SAML identity providers are registered with the admin API.",
+            ),
+            (
+                "/identity/attribute-maps",
+                "No attribute maps are registered with the admin API.",
+            ),
+            (
+                "/identity/bridge-routes",
+                "No bridge routes are registered with the admin API.",
+            ),
+            ("/identity/sessions", "No sessions are recorded by the admin API."),
+            (
+                "/identity/monitoring",
+                "No monitoring data is reported by the admin API.",
+            ),
+        ] {
+            let (st, _, page) = send(&h.app, get(path, &cookie)).await;
+            assert_eq!(st, StatusCode::OK, "{path}: {page}");
+            assert!(page.contains(message), "{path} should say {message:?}: {page}");
+        }
+    }
+
+    #[tokio::test]
+    async fn identity_pages_show_the_error_banner_when_the_admin_api_is_down() {
+        let port = {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            listener.local_addr().unwrap().port()
+        };
+        let admin = AdminApi::new(
+            format!("http://127.0.0.1:{port}"),
+            Some("test-token".to_string()),
+            None,
+            None,
+        );
+        let h = harness_with_admin(admin);
+        let cookie = login(&h.app).await;
+        for path in IDENTITY_PATHS {
+            let (st, _, page) = send(&h.app, get(path, &cookie)).await;
+            assert_eq!(st, StatusCode::OK, "{path} must render the error, not 500: {page}");
+            assert!(
+                page.contains("class=\"banner err id-err\""),
+                "{path} missing the error card: {page}"
+            );
+            assert!(page.contains("role=\"alert\""), "{path} error card is announced: {page}");
+            assert!(
+                page.contains("connect 127.0.0.1"),
+                "{path} missing the measured error: {page}"
+            );
+            assert!(page.contains("class=\"tabs id-tabs\""), "{path} lost the tabs: {page}");
+            assert!(page.contains("class=\"id-rail\""), "{path} lost the rail: {page}");
+            assert!(page.contains("Retry"), "{path} missing the retry link: {page}");
+        }
+    }
+
+    #[tokio::test]
+    async fn identity_pages_show_the_measured_http_error() {
+        let (_fake, h) = identity_harness(FakeAdminMode::Http500);
+        let cookie = login(&h.app).await;
+        let (st, _, page) = send(&h.app, get("/identity/clients", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(page.contains("class=\"banner err id-err\""), "{page}");
+        assert!(page.contains("HTTP 500"), "the measured status: {page}");
+        assert!(page.contains("admin exploded"), "the measured body: {page}");
+    }
+
+    #[tokio::test]
+    async fn identity_pages_refuse_an_anonymous_reader_while_enforcing() {
+        let (fake, h) = identity_harness(FakeAdminMode::Populated);
+        let cookie = login(&h.app).await;
+        let (st, _, _) = send(
+            &h.app,
+            post("/authz/settings", form(&[("mode", "enforce")]), &cookie),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+
+        let before = fake.requests().len();
+        for path in IDENTITY_PATHS {
+            let (st, _, page) = send(&h.app, get(path, "")).await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "anonymous {path} must be refused: {page}");
+            assert!(
+                page.to_lowercase().contains("session"),
+                "refusal reason on {path}: {page}"
+            );
+            assert!(!page.contains("Pet Portal"), "no data rendered on {path}: {page}");
+        }
+        assert_eq!(
+            fake.requests().len(),
+            before,
+            "anonymous requests must not call the admin API"
+        );
+
+        let (st, _, page) = send(&h.app, get("/identity/clients", &cookie)).await;
+        assert_eq!(st, StatusCode::OK, "signed-in enforce read: {page}");
+        assert!(page.contains("Pet Portal"));
+    }
+
+    /// Write the identity pages to `docs/design/snapshots/` with the stylesheet inlined, so a
+    /// reviewer can open them in a browser without starting the dashboard or a fake admin API.
+    ///
+    /// Ignored by default: it writes files, so it is not part of the ordinary test run.
+    #[tokio::test]
+    #[ignore = "writes docs/design/snapshots/identity-*.html for design review"]
+    async fn write_identity_page_snapshots() {
+        let dir = PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/design/snapshots"
+        ));
+        std::fs::create_dir_all(&dir).expect("snapshot directory");
+        let inline = |page: String| {
+            page.replace(
+                "<link rel=\"stylesheet\" href=\"/style.css\">",
+                &format!("<style>{STYLE}</style>"),
+            )
+        };
+
+        let (_fake, h) = identity_harness(FakeAdminMode::Populated);
+        let cookie = login(&h.app).await;
+        for (path, name) in [
+            ("/identity", "identity"),
+            ("/identity/clients", "identity-clients"),
+            ("/identity/saml-sps", "identity-saml-sps"),
+            ("/identity/saml-idps", "identity-saml-idps"),
+            ("/identity/attribute-maps", "identity-attribute-maps"),
+            ("/identity/bridge-routes", "identity-bridge-routes"),
+            ("/identity/sessions", "identity-sessions"),
+            ("/identity/monitoring", "identity-monitoring"),
+        ] {
+            let (st, _, page) = send(&h.app, get(path, &cookie)).await;
+            assert_eq!(st, StatusCode::OK, "{path}");
+            std::fs::write(dir.join(format!("{name}.html")), inline(page))
+                .expect("write populated snapshot");
+        }
+
+        let (_empty, h) = identity_harness(FakeAdminMode::Empty);
+        let cookie = login(&h.app).await;
+        let (st, _, page) = send(&h.app, get("/identity/clients", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        std::fs::write(dir.join("identity-clients-empty.html"), inline(page))
+            .expect("write empty snapshot");
+
+        let port = {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            listener.local_addr().unwrap().port()
+        };
+        let h = harness_with_admin(AdminApi::new(
+            format!("http://127.0.0.1:{port}"),
+            Some("test-token".to_string()),
+            None,
+            None,
+        ));
+        let cookie = login(&h.app).await;
+        let (st, _, page) = send(&h.app, get("/identity", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        std::fs::write(dir.join("identity-admin-api-down.html"), inline(page))
+            .expect("write error snapshot");
     }
 }
