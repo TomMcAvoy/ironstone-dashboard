@@ -34,11 +34,15 @@ use dashboard_core::{
     sha256_hex, DeployOutcome, NewDeployment, Relations, Store, Target, UserRow,
 };
 use maud::{html, Html as MaudHtml, DOCTYPE};
+use self::signal::{ConfigSignal, SignalKind, SignalSink};
 use serde::Deserialize;
 
 /// The dashboard listener's TLS configuration (`IRONSTONE_TLS_*`): HTTPS with a mandatory
 /// client certificate, or plain HTTP when the three variables are unset.
 pub mod tls;
+
+/// The config-change signal published to Kafka on a successful deploy or rollback.
+pub mod signal;
 
 pub static SPAN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -60,6 +64,14 @@ pub struct AppState {
     /// API is live without a second click. Off by default, so the manual deploy step (and every
     /// test of it) is unchanged; `serve()` reads the environment once rather than per request.
     pub auto_deploy: bool,
+    /// `IRONSTONE_GATEWAY_NODE_SECRET`: the shared secret the data plane presents as
+    /// `Authorization: Bearer …` on `GET /api/control-plane/apis`, and the key the Kafka signal
+    /// is signed with. `None` means the pull endpoint refuses every caller and no signal is
+    /// published — never an unauthenticated answer, and never an unsigned message.
+    pub node_secret: Option<String>,
+    /// Where a successful deploy or rollback signals the data plane. The no-op unless Kafka is
+    /// configured, so the console starts and deploys with no broker reachable.
+    pub signals: Arc<dyn SignalSink>,
 }
 
 /// `IRONSTONE_AUTO_DEPLOY=1|true|yes|on` turns the automatic deploy on; anything else is off.
@@ -119,6 +131,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/identity/sessions", get(identity_sessions))
         .route("/identity/monitoring", get(identity_monitoring))
         .route("/try", get(try_form).post(try_submit))
+        // The control plane's pull endpoint: a machine caller (the data plane), authenticated
+        // by the node secret rather than a console session.
+        .route("/api/control-plane/apis", get(control_plane_apis))
         .route("/health", get(health))
         .route("/style.css", get(style_css))
         .route("/theme.js", get(theme_js))
@@ -218,6 +233,8 @@ fn route_family(path: &str) -> &'static str {
         "api-detail"
     } else if path.starts_with("/identity") {
         "identity"
+    } else if path.starts_with("/api/control-plane") {
+        "control-plane"
     } else if path.starts_with("/try") {
         "try"
     } else if path.starts_with("/health") {
@@ -3837,8 +3854,8 @@ fn deliver(
         spec_for_target.as_deref(),
     );
     let finished_at = dashboard_core::now_rfc3339();
-    {
-        let store = st.store.lock().unwrap();
+    let revision = {
+        let store = lock_store(st);
         store.record_deployment(&NewDeployment {
             tenant: &tenant,
             api_id,
@@ -3864,6 +3881,32 @@ fn deliver(
             api_id,
             &format!("v{version} to {} — {}", st.target.describe(), outcome.detail),
         )?;
+        // The revision `record_deployment` just bumped (or left alone, for a failed delivery),
+        // read under the same lock so the signal cannot carry a value another writer has moved on
+        // from. It goes into the Kafka message below; the pull endpoint reads the same column.
+        store.revision(&tenant)?
+    };
+    if outcome.ok {
+        // One signal per successful deploy or rollback; a failed delivery changed nothing and
+        // publishes nothing. The signal is the wake-up, not the payload: the data plane pulls the
+        // documents from `GET /api/control-plane/apis`.
+        let signal = ConfigSignal {
+            kind: if action == "rollback" {
+                SignalKind::ApiRolledBack
+            } else {
+                SignalKind::ApiDeployed
+            },
+            tenant: tenant.clone(),
+            api_id: api_id.to_string(),
+            version,
+            revision,
+            sha256: sha.clone(),
+        };
+        if let Err(e) = st.signals.publish(&signal) {
+            // One line, no secret and no document. A signal failure never fails the deploy: the
+            // pull endpoint is the source of truth.
+            eprintln!("config signal: {e}");
+        }
     }
     Ok(Delivered {
         version: Some(version),
@@ -4087,6 +4130,121 @@ fn forbidden(title: &str, decision: &dashboard_core::AuthzDecision, back: &str) 
         p { a .btn href=(back) { "Back" } }
     };
     (StatusCode::FORBIDDEN, Html(page(title, body))).into_response()
+}
+
+// ------------------------------------------------ control plane (pull) ----
+
+#[derive(Deserialize)]
+struct ControlPlaneQuery {
+    #[serde(default)]
+    tenant: Option<String>,
+    #[serde(default)]
+    since: Option<i64>,
+}
+
+/// The store behind its mutex, recovering a poisoned lock rather than panicking a request.
+fn lock_store(st: &Arc<AppState>) -> std::sync::MutexGuard<'_, Store> {
+    st.store
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Constant-time comparison of the presented node secret with the configured one.
+///
+/// The same shape as `verify_password` in dashboard-core: XOR-fold every byte and compare once,
+/// so the comparison time does not depend on where the first differing byte is. The length check
+/// does reveal the length of the configured secret, the standard trade-off for a fixed bearer
+/// token.
+fn node_secret_matches(expected: &str, presented: &str) -> bool {
+    let a = expected.as_bytes();
+    let b = presented.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// 401 for the pull endpoint. The reason is fixed on purpose: it never echoes the secret, and the
+/// request log line carries only the path, never a header.
+fn node_unauthorized() -> Response {
+    let mut resp = (
+        StatusCode::UNAUTHORIZED,
+        Json(serde_json::json!({
+            "error": "unauthorized",
+            "detail": "Authorization: Bearer <node secret> is required on the control-plane endpoint"
+        })),
+    )
+        .into_response();
+    resp.headers_mut()
+        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    resp
+}
+
+/// `GET /api/control-plane/apis?tenant=<tenant>&since=<revision>` — the data plane's pull.
+///
+/// This is the control plane's answer to Tyk's `/system/apis`: the current revision for the
+/// tenant and, for every API that has a successful deployment, the stored version document of
+/// the latest one. `since` equal to the current revision is `304` with an empty body — the data
+/// plane holds what is current, so there is nothing to send.
+///
+/// Authenticated by the node secret (`IRONSTONE_GATEWAY_NODE_SECRET`), not by a console session:
+/// the caller is the data plane. It rides the console's own listener, so the mTLS hop is its
+/// transport protection.
+async fn control_plane_apis(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<ControlPlaneQuery>,
+) -> Response {
+    let Some(expected) = st.node_secret.as_deref() else {
+        // Without a configured secret there is nothing a caller could present that would be
+        // right, so every request is refused. `serve()` logs the unset variable at startup.
+        return node_unauthorized();
+    };
+    let presented = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim);
+    if !presented.is_some_and(|got| node_secret_matches(expected, got)) {
+        return node_unauthorized();
+    }
+
+    let tenant = query.tenant.unwrap_or_else(|| "default".to_string());
+    let store = lock_store(&st);
+    let revision = match store.revision(&tenant) {
+        Ok(revision) => revision,
+        Err(e) => return AppError::from(e).into_response(),
+    };
+    if query.since == Some(revision) {
+        return StatusCode::NOT_MODIFIED.into_response();
+    }
+    let documents = match store.deployed_documents(&tenant) {
+        Ok(documents) => documents,
+        Err(e) => return AppError::from(e).into_response(),
+    };
+    drop(store);
+
+    let mut apis = Vec::with_capacity(documents.len());
+    for d in documents {
+        match serde_json::from_str::<serde_json::Value>(&d.doc_json) {
+            Ok(doc) => apis.push(serde_json::json!({
+                "id": d.id,
+                "tenant": d.tenant,
+                "version": d.version,
+                "sha256": d.sha256,
+                "doc": doc,
+            })),
+            Err(e) => eprintln!(
+                "control-plane: {}/{} v{}: stored version document is not JSON ({e}); omitted",
+                d.tenant, d.id, d.version
+            ),
+        }
+    }
+    Json(serde_json::json!({ "revision": revision, "apis": apis })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -4846,12 +5004,33 @@ pub async fn serve(db_path: &PathBuf, addr: &str) -> Result<(), Box<dyn std::err
         }
     };
     let relations = Relations::load(&store)?;
+    // `IRONSTONE_GATEWAY_NODE_SECRET`: the shared secret the data plane presents on the pull
+    // endpoint and the key the Kafka signal is signed with. Only whether it is set is logged —
+    // never the value, and never the value of any header that carries it.
+    let node_secret = std::env::var("IRONSTONE_GATEWAY_NODE_SECRET")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    match &node_secret {
+        Some(secret) => eprintln!(
+            "control plane: node secret configured ({} characters, value not logged)",
+            secret.len()
+        ),
+        None => eprintln!(
+            "control plane: IRONSTONE_GATEWAY_NODE_SECRET is unset — GET /api/control-plane/apis will answer 401 and no config signal will be published"
+        ),
+    }
+    // Kafka is optional: no node secret or no broker list means the no-op sink, so the console
+    // starts, deploys and serves exactly as before with nothing to publish to.
+    let signals = signal::sink_from_env(node_secret.clone(), tokio::runtime::Handle::current());
     let state = Arc::new(AppState {
         store: Mutex::new(store),
         target,
         relations: Mutex::new(relations),
         admin_api,
         auto_deploy,
+        node_secret,
+        signals,
     });
     seed_authz(&state);
     seed_pq_identity(&state);
@@ -5187,6 +5366,31 @@ mod http_tests {
     }
 
     fn harness_with(admin_api: AdminApi, auto_deploy: bool) -> Harness {
+        harness_for(admin_api, auto_deploy, None, Arc::new(signal::NoopSink))
+    }
+
+    /// A harness whose control-plane endpoint knows `secret` (or none) and whose signal sink is
+    /// `sink` — a `RecordingSink` when a test needs to read what would have been published.
+    fn harness_control_plane(secret: Option<&str>, sink: Arc<dyn SignalSink>) -> Harness {
+        harness_for(
+            AdminApi::new(
+                "http://127.0.0.1:9",
+                Some("test-token".to_string()),
+                None,
+                None,
+            ),
+            false,
+            secret.map(|s| s.to_string()),
+            sink,
+        )
+    }
+
+    fn harness_for(
+        admin_api: AdminApi,
+        auto_deploy: bool,
+        node_secret: Option<String>,
+        signals: Arc<dyn SignalSink>,
+    ) -> Harness {
         let dir = temp_dir();
         let store = Store::open_in_memory().expect("in-memory store");
         let relations = Relations::load(&store).expect("relations");
@@ -5196,6 +5400,8 @@ mod http_tests {
             relations: Mutex::new(relations),
             admin_api,
             auto_deploy,
+            node_secret,
+            signals,
         });
         seed_authz(&state);
         seed_authz(&state); // idempotent: second call must not add a second admin
@@ -7169,5 +7375,464 @@ mod http_tests {
         assert_eq!(st, StatusCode::OK);
         std::fs::write(dir.join("identity-admin-api-down.html"), inline(page))
             .expect("write error snapshot");
+    }
+
+    // ------------------------------------------------- control plane (S1/S2) ----
+
+    fn get_bearer(path: &str, token: &str) -> Request<Body> {
+        Request::builder()
+            .method(Method::GET)
+            .uri(path)
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .expect("request")
+    }
+
+    fn version_sha(state: &Arc<AppState>, api_id: &str, version: i64) -> String {
+        let store = state.store.lock().unwrap();
+        store
+            .get_version(api_id, version)
+            .unwrap()
+            .expect("the version row exists")
+            .sha256
+    }
+
+    #[test]
+    fn the_node_secret_comparison_is_exact() {
+        assert!(node_secret_matches("abc123", "abc123"));
+        assert!(!node_secret_matches("abc123", "abc124"));
+        assert!(!node_secret_matches("abc123", "abc12"));
+        assert!(!node_secret_matches("abc123", "abc1234"));
+        assert!(!node_secret_matches("abc123", ""));
+    }
+
+    #[tokio::test]
+    async fn control_plane_pull_refuses_without_the_node_secret() {
+        let secret = "s3cret-node-token";
+        let h = harness_control_plane(Some(secret), Arc::new(signal::NoopSink));
+
+        // No header at all.
+        let (st, _, body) = send(&h.app, get("/api/control-plane/apis", "")).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        assert!(
+            !body.contains(secret),
+            "the 401 never echoes the secret: {body}"
+        );
+        // The wrong token.
+        let (st, _, body) = send(
+            &h.app,
+            get_bearer("/api/control-plane/apis", "wrong-token-here"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        assert!(!body.contains("wrong-token-here"));
+        // The right secret without the `Bearer ` prefix.
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/control-plane/apis")
+            .header("authorization", secret)
+            .body(Body::empty())
+            .expect("request");
+        let (st, _, _) = send(&h.app, req).await;
+        assert_eq!(
+            st,
+            StatusCode::UNAUTHORIZED,
+            "the Bearer prefix is required"
+        );
+
+        // The secret is not configured on this console: refused even with a bearer.
+        let h_none = harness_control_plane(None, Arc::new(signal::NoopSink));
+        let (st, _, _) = send(&h_none.app, get_bearer("/api/control-plane/apis", secret)).await;
+        assert_eq!(
+            st,
+            StatusCode::UNAUTHORIZED,
+            "an unset node secret refuses every caller"
+        );
+
+        // And with the right secret the endpoint answers.
+        let (st, _, _) = send(&h.app, get_bearer("/api/control-plane/apis", secret)).await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn control_plane_pull_serves_the_latest_deployed_document_and_304s_when_current() {
+        let secret = "s3cret-node-token";
+        let h = harness_control_plane(Some(secret), Arc::new(signal::NoopSink));
+        let cookie = login(&h.app).await;
+        import_pets(&h.app, &cookie).await;
+        let (st, _, _) = send(
+            &h.app,
+            post(
+                "/apis/pets/status",
+                form(&[("status", "published")]),
+                &cookie,
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+
+        // Before anything is deployed: revision 0 and no APIs. `tenant` defaults to `default`.
+        let (st, _, body) = send(&h.app, get_bearer("/api/control-plane/apis", secret)).await;
+        assert_eq!(st, StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(json["revision"], 0);
+        assert_eq!(json["apis"].as_array().map(|a| a.len()), Some(0));
+
+        // Deploy v1: revision 1, one API, the stored stamped release document.
+        let (st, _, _) = send(
+            &h.app,
+            post(
+                "/apis/pets/deploy",
+                form(&[("reason", "first deployment with a real reason")]),
+                &cookie,
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        let (st, _, body) = send(
+            &h.app,
+            get_bearer("/api/control-plane/apis?tenant=default", secret),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(json["revision"], 1);
+        let apis = json["apis"].as_array().expect("apis");
+        assert_eq!(apis.len(), 1);
+        assert_eq!(apis[0]["id"], "pets");
+        assert_eq!(apis[0]["tenant"], "default");
+        assert_eq!(apis[0]["version"], 1);
+        assert_eq!(apis[0]["sha256"], version_sha(&h.state, "pets", 1).as_str());
+        assert_eq!(
+            apis[0]["doc"]["release"]["version"], 1,
+            "the doc is the stamped release document stored for v1: {}",
+            apis[0]["doc"]
+        );
+        assert!(
+            apis[0]["doc"]["routes"].is_array(),
+            "and it carries the routes: {}",
+            apis[0]["doc"]
+        );
+
+        // `since` equal to the current revision: 304 and an empty body.
+        let (st, _, body) = send(
+            &h.app,
+            get_bearer("/api/control-plane/apis?tenant=default&since=1", secret),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_MODIFIED);
+        assert!(body.is_empty(), "304 carries no body, got: {body}");
+        // An older `since` still gets the body.
+        let (st, _, _) = send(
+            &h.app,
+            get_bearer("/api/control-plane/apis?tenant=default&since=0", secret),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // A second deploy: revision 2, and the latest document, not the first.
+        let (st, _, _) = send(
+            &h.app,
+            post(
+                "/apis/pets/deploy",
+                form(&[("reason", "second deployment with a real reason")]),
+                &cookie,
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        let (st, _, body) = send(
+            &h.app,
+            get_bearer("/api/control-plane/apis?tenant=default", secret),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(json["revision"], 2);
+        let apis = json["apis"].as_array().expect("apis");
+        assert_eq!(apis.len(), 1, "one entry per API, not one per deployment");
+        assert_eq!(
+            apis[0]["version"], 2,
+            "the latest successfully deployed version"
+        );
+        assert_eq!(apis[0]["sha256"], version_sha(&h.state, "pets", 2).as_str());
+        assert_eq!(apis[0]["doc"]["release"]["version"], 2);
+
+        // A rollback is a deployment: it bumps the revision and its new version is the latest.
+        let (st, _, _) = send(
+            &h.app,
+            post(
+                "/apis/pets/rollback",
+                form(&[("version", "1"), ("reason", "roll back to v1 after review")]),
+                &cookie,
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        let (st, _, body) = send(
+            &h.app,
+            get_bearer("/api/control-plane/apis?tenant=default", secret),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(json["revision"], 3, "the rollback bumped the revision");
+        assert_eq!(json["apis"][0]["version"], 3);
+        assert_eq!(json["apis"][0]["doc"]["release"]["version"], 3);
+        let (st, _, _) = send(
+            &h.app,
+            get_bearer("/api/control-plane/apis?tenant=default&since=3", secret),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_MODIFIED);
+
+        // Another tenant's revision is its own, and it has no APIs.
+        let (st, _, body) = send(
+            &h.app,
+            get_bearer("/api/control-plane/apis?tenant=acme", secret),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(json["revision"], 0);
+        assert_eq!(json["apis"].as_array().map(|a| a.len()), Some(0));
+    }
+
+    #[tokio::test]
+    async fn a_failed_deployment_neither_bumps_the_revision_nor_appears_in_the_pull() {
+        let secret = "s3cret-node-token";
+        let sink = Arc::new(signal::RecordingSink::new(secret));
+        let h = harness_control_plane(Some(secret), sink.clone());
+        let cookie = login(&h.app).await;
+        import_pets(&h.app, &cookie).await;
+        let (st, _, _) = send(
+            &h.app,
+            post(
+                "/apis/pets/status",
+                form(&[("status", "published")]),
+                &cookie,
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+
+        // Break the file target: `<dir>/default/pets` is a regular file, so the deployment
+        // directory cannot be created and `write_release` fails.
+        std::fs::create_dir_all(h.dir.join("default")).expect("dir");
+        std::fs::write(h.dir.join("default/pets"), b"not a directory").expect("blocker");
+
+        let (st, _, _) = send(
+            &h.app,
+            post(
+                "/apis/pets/deploy",
+                form(&[("reason", "a deployment that the target will refuse")]),
+                &cookie,
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        {
+            let store = h.state.store.lock().unwrap();
+            let ledger = store
+                .list_deployments(Some("default"), Some("pets"), None)
+                .unwrap();
+            assert_eq!(ledger.len(), 1);
+            assert!(!ledger[0].ok, "the ledger recorded the failure");
+            assert_eq!(
+                store.revision("default").unwrap(),
+                0,
+                "a failed delivery did not change the desired state"
+            );
+        }
+        let (st, _, body) = send(
+            &h.app,
+            get_bearer("/api/control-plane/apis?tenant=default", secret),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(json["revision"], 0);
+        assert_eq!(
+            json["apis"].as_array().map(|a| a.len()),
+            Some(0),
+            "an API with no successful deployment is not served: {body}"
+        );
+        assert!(
+            sink.sent().is_empty(),
+            "a failed deployment emits no signal"
+        );
+
+        // The target works again: the deployment succeeds, the revision moves and the API appears.
+        std::fs::remove_file(h.dir.join("default/pets")).expect("unblock");
+        let (st, _, _) = send(
+            &h.app,
+            post(
+                "/apis/pets/deploy",
+                form(&[("reason", "a deployment that will succeed now")]),
+                &cookie,
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        let (st, _, body) = send(
+            &h.app,
+            get_bearer("/api/control-plane/apis?tenant=default", secret),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(json["revision"], 1);
+        assert_eq!(
+            json["apis"][0]["version"], 2,
+            "v1 was the failed attempt, v2 is the successful one"
+        );
+        assert_eq!(sink.sent().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_successful_deploy_and_rollback_each_emit_one_signed_signal() {
+        let secret = "s3cret-node-token";
+        let sink = Arc::new(signal::RecordingSink::new(secret));
+        let h = harness_control_plane(Some(secret), sink.clone());
+        let cookie = login(&h.app).await;
+        import_pets(&h.app, &cookie).await;
+        let (st, _, _) = send(
+            &h.app,
+            post(
+                "/apis/pets/status",
+                form(&[("status", "published")]),
+                &cookie,
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+
+        let (st, _, _) = send(
+            &h.app,
+            post(
+                "/apis/pets/deploy",
+                form(&[("reason", "first deployment with a real reason")]),
+                &cookie,
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        let sent = sink.sent();
+        assert_eq!(sent.len(), 1, "one signal per successful deploy");
+        let first = &sent[0];
+        assert_eq!(first.signal.kind, signal::SignalKind::ApiDeployed);
+        assert_eq!(first.signal.tenant, "default");
+        assert_eq!(first.signal.api_id, "pets");
+        assert_eq!(first.signal.version, 1);
+        assert_eq!(first.signal.revision, 1);
+        assert_eq!(first.signal.sha256, version_sha(&h.state, "pets", 1));
+        assert!(
+            signal::verify(secret, &first.body, &first.signature),
+            "the signature verifies over the exact body bytes with the node secret"
+        );
+        assert!(
+            !signal::verify(secret, &first.body, &format!("{}00", first.signature)),
+            "and over nothing else"
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&first.body).expect("body json");
+        assert_eq!(parsed["type"], "ApiDeployed");
+        assert_eq!(parsed["tenant"], "default");
+        assert_eq!(parsed["api_id"], "pets");
+        assert_eq!(parsed["version"], 1);
+        assert_eq!(parsed["revision"], 1);
+        assert_eq!(parsed["sha256"], first.signal.sha256.as_str());
+        assert!(
+            parsed.get("doc").is_none(),
+            "the signal carries no document: {parsed}"
+        );
+
+        // A failed deployment emits nothing.
+        std::fs::remove_dir_all(h.dir.join("default/pets")).expect("remove");
+        std::fs::write(h.dir.join("default/pets"), b"not a directory").expect("blocker");
+        let (st, _, _) = send(
+            &h.app,
+            post(
+                "/apis/pets/deploy",
+                form(&[("reason", "a deployment that the target will refuse")]),
+                &cookie,
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        assert_eq!(sink.sent().len(), 1, "a failed deployment emits no signal");
+        std::fs::remove_file(h.dir.join("default/pets")).expect("unblock");
+
+        // Rollback: a second signal with its own type, version and revision.
+        let (st, _, _) = send(
+            &h.app,
+            post(
+                "/apis/pets/rollback",
+                form(&[("version", "1"), ("reason", "roll back to v1 after review")]),
+                &cookie,
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        let sent = sink.sent();
+        assert_eq!(sent.len(), 2);
+        let second = &sent[1];
+        assert_eq!(second.signal.kind, signal::SignalKind::ApiRolledBack);
+        assert_eq!(
+            second.signal.version, 3,
+            "the failed attempt took v2, the rollback is v3"
+        );
+        assert_eq!(
+            second.signal.revision, 2,
+            "the failed deployment did not bump; two successes did"
+        );
+        assert_eq!(second.signal.sha256, version_sha(&h.state, "pets", 3));
+        assert!(signal::verify(secret, &second.body, &second.signature));
+        let parsed: serde_json::Value = serde_json::from_slice(&second.body).expect("body json");
+        assert_eq!(parsed["type"], "ApiRolledBack");
+    }
+
+    #[tokio::test]
+    async fn a_sink_error_does_not_fail_the_deploy() {
+        let h = harness_control_plane(
+            Some("s3cret-node-token"),
+            Arc::new(signal::RecordingSink::failing()),
+        );
+        let cookie = login(&h.app).await;
+        import_pets(&h.app, &cookie).await;
+        let (st, _, _) = send(
+            &h.app,
+            post(
+                "/apis/pets/status",
+                form(&[("status", "published")]),
+                &cookie,
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        let (st, _, _) = send(
+            &h.app,
+            post(
+                "/apis/pets/deploy",
+                form(&[("reason", "a deploy with a failing signal sink")]),
+                &cookie,
+            ),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::SEE_OTHER,
+            "the deploy still redirects as deployed"
+        );
+        let store = h.state.store.lock().unwrap();
+        let latest = store
+            .latest_deployed("pets")
+            .unwrap()
+            .expect("the deployment was recorded");
+        assert!(latest.ok);
+        assert_eq!(
+            store.revision("default").unwrap(),
+            1,
+            "the revision moved regardless of the sink"
+        );
     }
 }

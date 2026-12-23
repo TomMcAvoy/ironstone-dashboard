@@ -36,7 +36,9 @@ pub use portal::reference_markdown;
 pub use pq::{PqIdentity, Sealed};
 pub use relations::{Relations, Tuple};
 pub use release::{check_reason, diff_documents, document_text, release_document, sha256_hex, DeployOutcome, Target};
-pub use store::{ApiSummary, DeploymentRow, NewDeployment, Stats, Store, UserRow, VersionRow};
+pub use store::{
+    ApiSummary, DeployedDocument, DeploymentRow, NewDeployment, Stats, Store, UserRow, VersionRow,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

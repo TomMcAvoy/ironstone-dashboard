@@ -111,7 +111,27 @@ The short version:
   `authz.decision=deny policy=forbid-deploy-without-reason`. The mode starts at
   **`would_deny`** (decide and record, the dual-run) and `enforce` refuses with 403.
 
+## Control-plane environment
+
+The data plane pulls what it serves from `GET /api/control-plane/apis` and wakes up on a Kafka
+signal; three variables configure that side. None of them is given a value here.
+
+- `IRONSTONE_GATEWAY_NODE_SECRET` — shared secret the data plane sends as `Authorization: Bearer …` on the pull endpoint, and the HMAC-SHA256 key the Kafka signal is signed with; unset = the endpoint answers 401 and nothing is published.
+- `IRONSTONE_CONFIG_TOPIC` — Kafka topic for the config-change signal (default `ironstone.gateway.config`).
+- `IRONSTONE_KAFKA_BROKERS` — comma-separated Kafka brokers for that signal (default the loopback broker `127.0.0.1:9092`); an empty value disables publishing.
+
 ## Honest limits
+
+- **The Kafka signal is a wake-up, not the payload.** The console publishes one signed message per
+  successful deploy or rollback (key = tenant, body `{"type","tenant","api_id","version","revision","sha256"}`,
+  header `x-ironstone-signature` = `hex(HMAC-SHA256(node_secret, body))`). A publish failure is one
+  logged line and never fails the deploy; with no broker reachable the console deploys exactly as
+  before and the next successful pull (on the data plane's own schedule or SIGHUP) still sees the
+  new revision. Only a **successful** deployment bumps the tenant's revision — a refused delivery
+  is recorded in the ledger and changes nothing the data plane would serve.
+- **The pull endpoint is authenticated by a shared bearer secret, not by a client identity.** It
+  rides the console's listener (mTLS when `IRONSTONE_TLS_*` is configured); the node secret is
+  compared in constant time and never logged.
 
 - **The sign-in is local, not the estate IdP.** A username and a salted SHA-256 password in the
   `users` table, not OIDC against the gateway — replacing it is the next step, and the actor

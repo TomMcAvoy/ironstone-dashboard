@@ -127,6 +127,15 @@ CREATE TABLE IF NOT EXISTS deployments (
 
 CREATE INDEX IF NOT EXISTS deployments_by_api ON deployments(api_id, id DESC);
 
+-- The control plane's desired-state revision: one monotonic integer per tenant. Bumped in the
+-- same transaction as a deployment that succeeded — and only then, because a refused delivery
+-- did not change what the data plane should be serving. The data plane sends the revision it
+-- holds as `?since=` on the pull endpoint and treats an equal answer as "current".
+CREATE TABLE IF NOT EXISTS revisions (
+    tenant   TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL
+);
+
 -- Console users. A user is the principal of an authorization decision; roles are the Cedar
 -- attribute `roles`, the tenant is the string it compares against the resource's.
 CREATE TABLE IF NOT EXISTS users (
@@ -205,6 +214,17 @@ pub struct Stats {
     pub apis: i64,
     pub routes: i64,
     pub published: i64,
+}
+
+/// One API's latest successfully deployed version, as the control plane publishes it.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DeployedDocument {
+    pub id: String,
+    pub tenant: String,
+    pub version: i64,
+    pub sha256: String,
+    /// The stamped release document text (JSON), exactly as stored in `versions.doc_json`.
+    pub doc_json: String,
 }
 
 /// One immutable version of an API's provisioning document.
@@ -1456,22 +1476,64 @@ impl Store {
         ];
         match &self.backend {
             Backend::Lite(conn) => {
-                lite_exec(conn, INSERT, &args)?;
-                Ok(conn.last_insert_rowid())
+                if d.ok {
+                    // The deployment row and the revision bump commit together. A deployment
+                    // recorded as successful with an unbumped revision would leave the data plane
+                    // waiting for a change nobody will tell it about; a bump with no row would
+                    // announce a deployment that was never recorded.
+                    let tx = conn.unchecked_transaction()?;
+                    lite_exec(&tx, INSERT, &args)?;
+                    let id = tx.last_insert_rowid();
+                    let bumped =
+                        lite_query_opt(&tx, Self::REVISION_BUMP, &[d.tenant.into()], |r| r.i64(0))?;
+                    if bumped.is_none() {
+                        return Err(Error::Invalid("revision bump returned no row".into()));
+                    }
+                    tx.commit()?;
+                    Ok(id)
+                } else {
+                    // A failed delivery did not change the desired state: the ledger records it,
+                    // the revision does not move.
+                    lite_exec(conn, INSERT, &args)?;
+                    Ok(conn.last_insert_rowid())
+                }
             }
             Backend::Pg(_) => {
                 // SQLite's `last_insert_rowid()` has no Postgres equivalent that is safe behind a
                 // shared client; the new id comes back from `RETURNING`.
                 let sql = format!("{} RETURNING id", pg_sql(INSERT));
+                let bump = d.ok;
+                let tenant: Val = d.tenant.into();
                 self.on_pg(move |client| {
-                    let owned = pg_args(&args);
-                    let params = pg_refs(&owned);
-                    let row = client.query_one(sql.as_str(), &params)?;
-                    Ok(row.try_get::<_, i64>(0)?)
+                    let mut tx = client.transaction()?;
+                    let id = {
+                        let owned = pg_args(&args);
+                        let params = pg_refs(&owned);
+                        let row = tx.query_one(sql.as_str(), &params)?;
+                        row.try_get::<_, i64>(0)?
+                    };
+                    if bump {
+                        let bumped =
+                            pg_query_opt(&mut tx, Self::REVISION_BUMP, &[tenant], |r| r.i64(0))?;
+                        if bumped.is_none() {
+                            return Err(Error::Invalid("revision bump returned no row".into()));
+                        }
+                    }
+                    tx.commit()?;
+                    Ok(id)
                 })
             }
         }
     }
+
+    /// The statement that advances one tenant's revision by exactly one and returns the new value.
+    ///
+    /// One statement, so two writers cannot both read 5 and both write 6: the increment happens
+    /// inside the database, on the row itself. The same text runs on SQLite and Postgres — both
+    /// accept the table-qualified column on the right of `DO UPDATE` and `RETURNING`.
+    const REVISION_BUMP: &str = "INSERT INTO revisions (tenant, revision) VALUES (?1, 1)
+         ON CONFLICT(tenant) DO UPDATE SET revision = revisions.revision + 1
+         RETURNING revision";
 
     /// The deployment ledger, newest first.
     ///
@@ -1521,6 +1583,76 @@ impl Store {
                 gateway_ref: r.opt_text(12)?,
             })
         })
+    }
+
+    // ------------------------------------------------------- control plane ----
+
+    /// A tenant's control-plane revision, or 0 when nothing has ever been deployed for it.
+    ///
+    /// The revision is the sync marker of the control-plane/data-plane design: a monotonic
+    /// integer bumped by every successful deployment (a rollback is a deployment), read by the
+    /// data plane as `?since=<revision>`.
+    pub fn revision(&self, tenant: &str) -> Result<i64, Error> {
+        let row = self.query_opt(
+            "SELECT revision FROM revisions WHERE tenant = ?1",
+            &[tenant.into()],
+            |r| r.i64(0),
+        )?;
+        Ok(row.unwrap_or(0))
+    }
+
+    /// Advance one tenant's revision by one and return the new value.
+    ///
+    /// Atomic on both backends: [`Self::REVISION_BUMP`] is a single `INSERT ... ON CONFLICT DO
+    /// UPDATE ... RETURNING`, so there is no read-modify-write window between two writers.
+    pub fn bump_revision(&self, tenant: &str) -> Result<i64, Error> {
+        let row = self.query_opt(Self::REVISION_BUMP, &[tenant.into()], |r| r.i64(0))?;
+        row.ok_or_else(|| Error::Invalid("revision bump returned no row".into()))
+    }
+
+    /// For every API in `tenant` that has been deployed successfully at least once: the version
+    /// document of its most recent successful deployment — what the data plane should be serving.
+    ///
+    /// An API that was never deployed successfully is not returned (the subquery finds no
+    /// deployment). A latest deployment whose version row is missing from `versions` is omitted
+    /// rather than answered with an older document: the ledger says something is live that the
+    /// store cannot produce, and serving the previous version would be a lie about it. That case
+    /// is logged, without the document and without the node secret.
+    pub fn deployed_documents(&self, tenant: &str) -> Result<Vec<DeployedDocument>, Error> {
+        const SQL: &str = "SELECT a.id, a.tenant, d.version, v.sha256, v.doc_json
+             FROM apis a
+             JOIN deployments d ON d.id = (
+                 SELECT MAX(id) FROM deployments
+                 WHERE api_id = a.id AND ok = 1 AND tenant = a.tenant
+             )
+             LEFT JOIN versions v ON v.api_id = d.api_id AND v.version = d.version
+             WHERE a.tenant = ?1
+             ORDER BY a.id";
+        let rows = self.query(SQL, &[tenant.into()], |r| {
+            Ok((
+                r.text(0)?,
+                r.text(1)?,
+                r.i64(2)?,
+                r.opt_text(3)?,
+                r.opt_text(4)?,
+            ))
+        })?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, tenant, version, sha256, doc_json) in rows {
+            match (sha256, doc_json) {
+                (Some(sha256), Some(doc_json)) => out.push(DeployedDocument {
+                    id,
+                    tenant,
+                    version,
+                    sha256,
+                    doc_json,
+                }),
+                _ => eprintln!(
+                    "control-plane: {tenant}/{id} v{version} is the latest successful deployment but has no stored version document; omitted"
+                ),
+            }
+        }
+        Ok(out)
     }
 
     /// The most recent successful deployment for an API — what the gateway is believed to be
@@ -1801,6 +1933,10 @@ const TABLES: &[TableSpec] = &[
             ("detail", ColKind::Text),
             ("gateway_ref", ColKind::OptText),
         ],
+    },
+    TableSpec {
+        name: "revisions",
+        columns: &[("tenant", ColKind::Text), ("revision", ColKind::Int)],
     },
     TableSpec {
         name: "users",
@@ -2352,6 +2488,205 @@ paths:\n  /pets:\n    get:\n      operationId: listPets\n      responses:\n     
         assert_eq!(ddl(false), SCHEMA, "the SQLite schema is unchanged");
     }
 
+    #[test]
+    fn the_revision_starts_at_zero_and_bumps_monotonically_per_tenant() {
+        let store = Store::open_in_memory().expect("memory store");
+        assert_eq!(store.revision("default").expect("revision"), 0);
+        assert_eq!(store.bump_revision("default").expect("bump"), 1);
+        assert_eq!(store.bump_revision("default").expect("bump"), 2);
+        assert_eq!(store.revision("default").expect("revision"), 2);
+        assert_eq!(
+            store.revision("acme").expect("revision"),
+            0,
+            "a tenant's revision is its own"
+        );
+        assert_eq!(store.bump_revision("acme").expect("bump"), 1);
+        assert_eq!(
+            store.revision("default").expect("revision"),
+            2,
+            "bumping acme does not move default"
+        );
+        assert_eq!(store.bump_revision("acme").expect("bump"), 2);
+        assert_eq!(store.revision("acme").expect("revision"), 2);
+    }
+
+    #[test]
+    fn only_a_successful_deployment_bumps_the_revision() {
+        let mut store = Store::open_in_memory().expect("open");
+        let outcome = import_document(SPEC, None, "", "now").expect("import");
+        store.save(&outcome, SPEC).expect("save");
+        let mut d = NewDeployment {
+            tenant: "acme",
+            api_id: "pet-store",
+            version: 1,
+            target: "file",
+            reason: "first deploy",
+            actor: "dashboard",
+            requested_at: "2026-12-23T00:00:00Z",
+            finished_at: "2026-12-23T00:00:01Z",
+            ok: false,
+            http_status: None,
+            detail: "target refused",
+            gateway_ref: None,
+        };
+        store
+            .record_deployment(&d)
+            .expect("failed deployment recorded");
+        assert_eq!(
+            store.revision("acme").unwrap(),
+            0,
+            "a failed delivery does not change the desired state"
+        );
+        d.ok = true;
+        d.detail = "wrote 10 bytes";
+        store.record_deployment(&d).expect("deployment recorded");
+        assert_eq!(store.revision("acme").unwrap(), 1);
+        d.ok = false;
+        d.detail = "target refused again";
+        d.version = 2;
+        store
+            .record_deployment(&d)
+            .expect("failed deployment recorded");
+        assert_eq!(
+            store.revision("acme").unwrap(),
+            1,
+            "and a later failure leaves the revision where the last success put it"
+        );
+        assert_eq!(
+            store.revision("globex").unwrap(),
+            0,
+            "another tenant's revision is untouched"
+        );
+    }
+
+    #[test]
+    fn deployed_documents_returns_the_latest_successful_version_and_skips_the_rest() {
+        let mut store = Store::open_in_memory().expect("open");
+        let mut outcome = import_document(SPEC, None, "", "now").expect("import");
+        outcome.api.tenant = "acme".to_string();
+        store.save(&outcome, SPEC).expect("save");
+
+        // A second API in the same tenant that is never deployed, and a deployed one in another
+        // tenant that must not appear in acme's answer.
+        let mut second = import_document(SPEC, Some("pet-store-2"), "", "now").expect("import 2");
+        second.api.tenant = "acme".to_string();
+        store.save(&second, SPEC).expect("save 2");
+        let mut other =
+            import_document(SPEC, Some("pet-store-globex"), "", "now").expect("import 3");
+        other.api.tenant = "globex".to_string();
+        store.save(&other, SPEC).expect("save 3");
+
+        assert_eq!(
+            store
+                .record_version(
+                    "acme",
+                    "pet-store",
+                    r#"{"version":1}"#,
+                    "sha-v1",
+                    "reason one long enough",
+                    "dashboard",
+                    "now"
+                )
+                .expect("v1"),
+            1
+        );
+        assert_eq!(
+            store
+                .record_version(
+                    "acme",
+                    "pet-store",
+                    r#"{"version":2}"#,
+                    "sha-v2",
+                    "reason two long enough",
+                    "dashboard",
+                    "now"
+                )
+                .expect("v2"),
+            2
+        );
+        for (version, ok) in [(1, true), (2, true), (2, false)] {
+            store
+                .record_deployment(&NewDeployment {
+                    tenant: "acme",
+                    api_id: "pet-store",
+                    version,
+                    target: "file",
+                    reason: "a deployment",
+                    actor: "dashboard",
+                    requested_at: "now",
+                    finished_at: "now",
+                    ok,
+                    http_status: None,
+                    detail: "",
+                    gateway_ref: None,
+                })
+                .expect("record deployment");
+        }
+        store
+            .record_version(
+                "globex",
+                "pet-store-globex",
+                r#"{"version":"globex"}"#,
+                "sha-globex",
+                "reason long enough",
+                "dashboard",
+                "now",
+            )
+            .expect("globex v1");
+        store
+            .record_deployment(&NewDeployment {
+                tenant: "globex",
+                api_id: "pet-store-globex",
+                version: 1,
+                target: "file",
+                reason: "a deployment",
+                actor: "dashboard",
+                requested_at: "now",
+                finished_at: "now",
+                ok: true,
+                http_status: None,
+                detail: "",
+                gateway_ref: None,
+            })
+            .expect("globex deployment");
+
+        let docs = store.deployed_documents("acme").expect("documents");
+        assert_eq!(docs.len(), 1, "only the deployed API of acme: {docs:?}");
+        assert_eq!(docs[0].id, "pet-store");
+        assert_eq!(docs[0].tenant, "acme");
+        assert_eq!(
+            docs[0].version, 2,
+            "the latest successful deployment, not the first"
+        );
+        assert_eq!(docs[0].sha256, "sha-v2");
+        assert_eq!(docs[0].doc_json, r#"{"version":2}"#);
+
+        // A deployment whose version row is missing is omitted rather than answered with v2.
+        store
+            .record_deployment(&NewDeployment {
+                tenant: "acme",
+                api_id: "pet-store-2",
+                version: 7,
+                target: "file",
+                reason: "a deployment with no stored document",
+                actor: "dashboard",
+                requested_at: "now",
+                finished_at: "now",
+                ok: true,
+                http_status: None,
+                detail: "",
+                gateway_ref: None,
+            })
+            .expect("deployment without a version row");
+        let docs = store.deployed_documents("acme").expect("documents");
+        assert_eq!(
+            docs.len(),
+            1,
+            "an API whose latest deployment has no document is omitted, not served stale: {docs:?}"
+        );
+        assert_eq!(docs[0].id, "pet-store");
+    }
+
     // ------------------------------------------------------------ postgres ----
     //
     // These run only when `IRONSTONE_TEST_PG_URL` points at a database the test may write to.
@@ -2616,5 +2951,81 @@ paths:\n  /ping:\n    get:\n      operationId: ping\n      responses:\n        '
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn pg_revision_and_deployed_documents() {
+        let Some(mut store) = pg_store() else { return };
+        let id = unique("pg-api");
+        let tenant = unique("pg-rev");
+        let spec = pg_spec(&id);
+        let mut outcome =
+            import_document(&spec, Some(&id), "", "2026-12-23T00:00:00Z").expect("import");
+        outcome.api.tenant = tenant.clone();
+        store.save(&outcome, &spec).expect("save");
+
+        assert_eq!(store.revision(&tenant).expect("revision"), 0);
+        assert_eq!(store.bump_revision(&tenant).expect("bump"), 1);
+        assert_eq!(store.revision(&tenant).expect("revision"), 1);
+
+        let v = store
+            .record_version(
+                &tenant,
+                &id,
+                r#"{"doc":"pg"}"#,
+                "sha-pg",
+                "pg revision test",
+                "pg-test",
+                "2026-12-23T00:00:00Z",
+            )
+            .expect("record version");
+        let d = NewDeployment {
+            tenant: &tenant,
+            api_id: &id,
+            version: v,
+            target: "file",
+            reason: "pg test deploy",
+            actor: "pg-test",
+            requested_at: "2026-12-23T00:00:00Z",
+            finished_at: "2026-12-23T00:00:01Z",
+            ok: false,
+            http_status: None,
+            detail: "refused",
+            gateway_ref: None,
+        };
+        store.record_deployment(&d).expect("failed deployment");
+        assert_eq!(
+            store.revision(&tenant).expect("revision"),
+            1,
+            "a failed deployment does not bump the revision on postgres either"
+        );
+        assert!(
+            store
+                .deployed_documents(&tenant)
+                .expect("documents")
+                .is_empty(),
+            "a failed deployment is not published"
+        );
+
+        let ok = NewDeployment {
+            ok: true,
+            detail: "wrote 10 bytes",
+            ..d
+        };
+        store.record_deployment(&ok).expect("successful deployment");
+        assert_eq!(
+            store.revision(&tenant).expect("revision"),
+            2,
+            "a successful deployment bumps the revision in the deployment's transaction"
+        );
+        let docs = store.deployed_documents(&tenant).expect("documents");
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].id, id);
+        assert_eq!(docs[0].tenant, tenant);
+        assert_eq!(docs[0].version, v);
+        assert_eq!(docs[0].sha256, "sha-pg");
+        assert_eq!(docs[0].doc_json, r#"{"doc":"pg"}"#);
+
+        assert!(store.delete(&id).unwrap());
     }
 }

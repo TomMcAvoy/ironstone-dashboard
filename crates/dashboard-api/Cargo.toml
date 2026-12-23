@@ -18,11 +18,18 @@ axum = "0.8.9"
 axum-server = { version = "0.8", features = ["tls-rustls"] }
 dashboard-core = { version = "0.1.0", path = "../dashboard-core" }
 hex = "0.4.3"
+# The HMAC-SHA256 in the Kafka signal's `x-ironstone-signature` header.
+hmac = "0.13"
 maud = "0.28.0"
+# The Kafka producer for the config-change signal. Pure Rust (`rdkafka` would put a librdkafka C
+# build on every host), and no compression features: the console sends one small uncompressed
+# record per deploy, and the codec crates would only lengthen the build.
+rskafka = { version = "0.6", default-features = false }
 rustls = "0.23"
 rustls-pemfile = "2"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+sha2 = "0.11.3"
 tokio = { version = "1.55.0", features = ["full"] }
 
 [dev-dependencies]
