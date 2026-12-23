@@ -96,4 +96,38 @@ paths:
         assert!(md.contains("| `id` | path | yes | string |"));
         assert!(md.contains("Responses: 200, 404"));
     }
+
+    #[test]
+    fn an_api_without_descriptions_summary_responses_or_params_still_renders() {
+        let api = crate::model::Api {
+            id: "bare".into(),
+            tenant: crate::model::DEFAULT_TENANT.into(),
+            title: "Bare".into(),
+            version: "1".into(),
+            description: None,
+            openapi_version: "3.0.3".into(),
+            base_path: "/".into(),
+            upstream: "https://bare.internal".into(),
+            spec_sha256: "abc".into(),
+            status: crate::model::Status::Draft,
+            routes: vec![crate::model::Route {
+                id: "GET:/ping".into(),
+                method: crate::model::Method::Get,
+                path: "/ping".into(),
+                operation_id: "ping".into(),
+                summary: None,
+                params: vec![],
+                responses: vec![],
+                upstream_path: "/ping".into(),
+                policies: crate::model::Policies::default(),
+            }],
+            created_at: "now".into(),
+            updated_at: "now".into(),
+        };
+        let md = reference_markdown(&api);
+        assert!(md.starts_with("# Bare\n\n- Version: 1\n"), "{md}");
+        assert!(md.contains("| GET | `/ping` | `ping` |  |"));
+        assert!(!md.contains("Responses:"));
+        assert!(!md.contains("| Parameter |"));
+    }
 }

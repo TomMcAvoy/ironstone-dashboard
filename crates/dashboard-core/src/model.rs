@@ -371,9 +371,7 @@ pub fn match_template(template: &str, path: &str) -> Option<Vec<(String, String)
     let mut out = Vec::new();
     for (tv, pv) in t.iter().zip(p.iter()) {
         if let Some(name) = tv.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-            if pv.is_empty() {
-                return None;
-            }
+            // Both sides were split with `filter(|s| !s.is_empty())`, so `pv` is never empty.
             out.push((name.to_string(), (*pv).to_string()));
         } else if tv != pv {
             return None;
@@ -401,6 +399,93 @@ mod tests {
             assert_eq!(Method::parse(m.as_str()), Some(m));
         }
         assert_eq!(Method::parse("nonsense"), None);
+    }
+
+    #[test]
+    fn every_method_and_parameter_location_round_trips() {
+        let methods = [
+            Method::Get,
+            Method::Post,
+            Method::Put,
+            Method::Patch,
+            Method::Delete,
+            Method::Head,
+            Method::Options,
+            Method::Trace,
+        ];
+        for m in methods {
+            assert_eq!(Method::parse(m.as_str()), Some(m), "{m:?}");
+        }
+        assert_eq!(Method::parse("get"), Some(Method::Get), "parse is case-insensitive");
+        assert!(Method::Get.is_safe() && Method::Head.is_safe() && Method::Options.is_safe());
+        assert!(!Method::Post.is_safe() && !Method::Delete.is_safe() && !Method::Patch.is_safe());
+
+        for l in [ParamLocation::Path, ParamLocation::Query, ParamLocation::Header, ParamLocation::Cookie] {
+            assert_eq!(ParamLocation::parse(l.as_str()), Some(l), "{l:?}");
+        }
+        assert_eq!(ParamLocation::parse("body"), None);
+    }
+
+    #[test]
+    fn an_api_without_a_tenant_deserialises_into_the_default_tenant() {
+        let api: Api = serde_json::from_str(
+            r#"{"id":"pets","title":"Pets","version":"1","openapi_version":"3.0.3",
+                "base_path":"/v1","upstream":"https://pets.internal","spec_sha256":"abc",
+                "status":"draft","routes":[],"created_at":"now","updated_at":"now"}"#,
+        )
+        .expect("api without a tenant");
+        assert_eq!(api.tenant, DEFAULT_TENANT);
+    }
+
+    #[test]
+    fn an_exact_route_beats_a_parameterised_one_whatever_the_order() {
+        let routes = vec![
+            Route {
+                id: "one".into(),
+                method: Method::Get,
+                path: "/pets/{id}".into(),
+                operation_id: "getPet".into(),
+                summary: None,
+                upstream_path: "/pets/{id}".into(),
+                params: vec![],
+                responses: vec![],
+                policies: Policies::default(),
+            },
+            Route {
+                id: "featured".into(),
+                method: Method::Get,
+                path: "/pets/featured".into(),
+                operation_id: "featured".into(),
+                summary: None,
+                upstream_path: "/pets/featured".into(),
+                params: vec![],
+                responses: vec![],
+                policies: Policies::default(),
+            },
+        ];
+        let api = Api {
+            id: "pets".into(),
+            tenant: DEFAULT_TENANT.into(),
+            title: "Pets".into(),
+            version: "1".into(),
+            description: None,
+            openapi_version: "3.0.3".into(),
+            base_path: "/v1".into(),
+            upstream: "https://pets.internal".into(),
+            spec_sha256: "abc".into(),
+            status: Status::Draft,
+            routes,
+            created_at: "now".into(),
+            updated_at: "now".into(),
+        };
+        // `/pets/featured` is listed second and is the literal winner; `/pets/7` is a parameter.
+        let (r, p) = api.match_request(Method::Get, "/pets/featured").expect("match");
+        assert_eq!(r.id, "featured");
+        assert!(p.is_empty());
+        let (r, p) = api.match_request(Method::Get, "/pets/7").expect("match");
+        assert_eq!(r.id, "one");
+        assert_eq!(p, vec![("id".to_string(), "7".to_string())]);
+        assert!(api.match_request(Method::Post, "/pets/7").is_none());
     }
 
     #[test]

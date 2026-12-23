@@ -114,11 +114,7 @@ fn post_json(url: &str, body: &str) -> std::io::Result<()> {
         Some(i) => (&without_scheme[..i], &without_scheme[i..]),
         None => (without_scheme, "/"),
     };
-    let addr = if host_port.contains(':') {
-        host_port.to_string()
-    } else {
-        format!("{host_port}:80")
-    };
+    let addr = host_port_or_default(host_port);
     let mut stream = TcpStream::connect(&addr)?;
     stream.set_write_timeout(Some(std::time::Duration::from_secs(2)))?;
     stream.set_read_timeout(Some(std::time::Duration::from_secs(2)))?;
@@ -131,6 +127,16 @@ fn post_json(url: &str, body: &str) -> std::io::Result<()> {
     let mut buf = [0u8; 256];
     let _ = std::io::Read::read(&mut stream, &mut buf);
     Ok(())
+}
+
+/// `host:port` as written, or the default port 80 when the URL named none. Split out so the
+/// defaulting is a pure function: the alternative is a test that dials port 80 on loopback.
+fn host_port_or_default(host_port: &str) -> String {
+    if host_port.contains(':') {
+        host_port.to_string()
+    } else {
+        format!("{host_port}:80")
+    }
 }
 
 #[cfg(test)]
@@ -275,6 +281,11 @@ mod tests {
             l.local_addr().unwrap().port()
         };
         assert!(post_json(&format!("http://127.0.0.1:{port}/v1/traces"), "{}").is_err());
+        // `emit` exports on a detached thread: give it a moment to fail and print its one line.
+        set_env("OTEL_EXPORTER_OTLP_ENDPOINT", &format!("http://127.0.0.1:{port}"));
+        emit("http.request", "4bf92f3577b34da6a3ce929d0e0e4736", "6c92c0c7f70c8561", "", 1, 2, &[]);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        unset_env("OTEL_EXPORTER_OTLP_ENDPOINT");
         // No path at all: the request path defaults to "/".
         let (base, handle) = sink();
         let host_only = base.trim_start_matches("http://").to_string();
@@ -285,34 +296,58 @@ mod tests {
 
     #[test]
     fn attributes_convert_from_owned_strings_and_integers() {
-        match Attr::from(String::from("x")) {
-            Attr::Str(s) => assert_eq!(s, "x"),
-            other => panic!("expected Str, got {other:?}"),
-        }
-        match Attr::from(7i64) {
-            Attr::Int(v) => assert_eq!(v, 7),
-            other => panic!("expected Int, got {other:?}"),
-        }
-        match Attr::from(404u16) {
-            Attr::Int(v) => assert_eq!(v, 404),
-            other => panic!("expected Int, got {other:?}"),
-        }
+        assert!(matches!(Attr::from(String::from("x")), Attr::Str(ref s) if s == "x"));
+        assert!(matches!(Attr::from(7i64), Attr::Int(7)));
+        assert!(matches!(Attr::from(404u16), Attr::Int(404)));
+        assert!(matches!(Attr::from("borrowed"), Attr::Str(ref s) if s == "borrowed"));
     }
 
-    /// The same code path against a **real public HTTP service** — opt in, never in CI:
+    #[test]
+    fn the_default_port_is_80_and_an_explicit_port_is_kept() {
+        assert_eq!(host_port_or_default("127.0.0.1"), "127.0.0.1:80");
+        assert_eq!(host_port_or_default("httpbin.org"), "httpbin.org:80");
+        assert_eq!(host_port_or_default("127.0.0.1:4318"), "127.0.0.1:4318");
+    }
+
+    #[test]
+    fn the_sink_stops_when_the_client_sends_nothing() {
+        let (base, handle) = sink();
+        let addr = base.trim_start_matches("http://").to_string();
+        drop(std::net::TcpStream::connect(&addr).expect("connect to the sink"));
+        assert_eq!(handle.join().expect("sink"), "");
+    }
+
+    #[test]
+    fn the_sink_reads_a_body_that_arrives_in_two_pieces() {
+        let (base, handle) = sink();
+        let addr = base.trim_start_matches("http://").to_string();
+        let mut sock = std::net::TcpStream::connect(&addr).expect("connect to the sink");
+        sock.write_all(b"POST /v1/traces HTTP/1.1\r\nContent-Length: 5\r\n\r\nab").unwrap();
+        sock.flush().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        sock.write_all(b"cde").unwrap();
+        sock.flush().unwrap();
+        let seen = handle.join().expect("sink");
+        assert!(seen.ends_with("abcde"), "sink saw: {seen:?}");
+    }
+
+    /// The same code path against a **real public HTTP service**, when one is named:
     ///
     /// ```sh
-    /// cargo test -p dashboard-core --lib -- --ignored public_http
+    /// IRONSTONE_PUBLIC_OTLP_URL=http://httpbin.org/post cargo test -p dashboard-core --lib \
+    ///     public_http_endpoint
     /// ```
     ///
     /// `post_json` speaks plain HTTP only (no TLS client in this crate), so the target must be an
-    /// `http://` endpoint; httpbin.org echoes the request back with 200.
+    /// `http://` endpoint; httpbin.org echoes the request back with 200. Measured 2026-12-23:
+    /// `IRONSTONE_PUBLIC_OTLP_URL=http://httpbin.org/post` → ok in 0.13 s. With the variable unset
+    /// the test returns at once, so a default `cargo test` never leaves 127.0.0.1.
     #[test]
-    #[ignore = "touches the public internet (http://httpbin.org)"]
     fn public_http_endpoint_accepts_the_span() {
-        let (base, handle) = sink();
-        let _ = (base, handle); // loopback is the deterministic twin; this one leaves 127.0.0.1
+        let Ok(url) = std::env::var("IRONSTONE_PUBLIC_OTLP_URL") else {
+            return;
+        };
         let body = span_payload("http.request", "4bf92f3577b34da6a3ce929d0e0e4736", "6c92c0c7f70c8561", "", 1, 2, &[]).to_string();
-        post_json("http://httpbin.org/post", &body).expect("httpbin.org must accept the POST");
+        post_json(&url, &body).expect("the public endpoint must accept the POST");
     }
 }

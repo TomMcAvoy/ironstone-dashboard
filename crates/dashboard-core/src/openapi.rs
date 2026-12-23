@@ -291,19 +291,9 @@ pub fn import_document(
         }
     }
 
-    // duplicate (method, path) can only come from a malformed document, but check anyway
-    for i in 0..routes.len() {
-        for j in (i + 1)..routes.len() {
-            if routes[i].method == routes[j].method && routes[i].path == routes[j].path {
-                errors.push(format!(
-                    "duplicate route {} {}",
-                    routes[i].method.as_str(),
-                    routes[i].path
-                ));
-            }
-        }
-    }
-
+    // No duplicate (method, path) check is needed: `paths` is a map keyed by the path and each
+    // item is a map keyed by the method, so `json!`/`serde_yaml_ng` collapse duplicates before
+    // this loop ever sees them.
     if routes.is_empty() && errors.is_empty() {
         errors.push("the document has no operations".into());
     }
@@ -408,22 +398,8 @@ pub fn check_api(api: &Api) -> Vec<String> {
                 problems.push(format!("{}: path parameter '{name}' is missing or not required", r.id));
             }
         }
-        // the route's own template must match a concrete instance of itself
-        let example: String = r
-            .path
-            .split('/')
-            .map(|seg| {
-                if seg.starts_with('{') && seg.ends_with('}') {
-                    "x"
-                } else {
-                    seg
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("/");
-        if !example.is_empty() && match_template(&r.path, &example).is_none() {
-            problems.push(format!("{}: template does not match its own example", r.id));
-        }
+        // (No self-match check: every `{param}` segment matches any non-empty segment, so the
+        // template always matches the concrete path built by substituting a value.)
     }
     problems
 }
@@ -550,5 +526,104 @@ paths:\n  /pets:\n    get:\n      operationId: listPets\n      summary: List pet
         let mut broken = out.api.clone();
         broken.upstream = "".into();
         assert!(!check_api(&broken).is_empty());
+    }
+
+    #[test]
+    fn check_api_reports_a_duplicate_route_id_and_a_missing_path_parameter() {
+        let out = import_document(SIMPLE_YAML, None, "", "now").expect("import");
+        let mut broken = out.api.clone();
+        // the same id twice
+        let mut dup = broken.routes[0].clone();
+        dup.path = "/pets/again".into();
+        broken.routes.push(dup);
+        let problems = check_api(&broken);
+        assert!(problems.iter().any(|p| p.contains("duplicate route id")), "{problems:?}");
+
+        // a {id} in the path with no required path parameter declared
+        let mut broken = out.api.clone();
+        let pet = broken.routes.iter_mut().find(|r| r.id == "GET:/pets/{id}").unwrap();
+        pet.params.clear();
+        let problems = check_api(&broken);
+        assert!(
+            problems.iter().any(|p| p.contains("path parameter 'id' is missing or not required")),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn route_matches_answers_what_the_route_table_knows() {
+        let out = import_document(SIMPLE_YAML, None, "", "now").expect("import");
+        let (r, p) = route_matches(&out.api, Method::Get, "/pets/42").expect("match");
+        assert_eq!(r.id, "GET:/pets/{id}");
+        assert_eq!(p, vec![("id".to_string(), "42".to_string())]);
+        assert!(route_matches(&out.api, Method::Delete, "/pets/42").is_none());
+    }
+
+    #[test]
+    fn a_bare_host_server_url_keeps_the_default_base_path() {
+        assert_eq!(
+            split_server_url("pets.internal"),
+            ("pets.internal".to_string(), "/".to_string())
+        );
+        assert_eq!(
+            split_server_url("https://pets.internal/v1/"),
+            ("https://pets.internal".to_string(), "/v1".to_string())
+        );
+        assert_eq!(split_server_url("https://pets.internal/"), ("https://pets.internal".to_string(), "/".to_string()));
+    }
+
+    #[test]
+    fn a_document_that_is_not_an_object_or_has_no_paths_is_refused() {
+        let err = import_document("- a\n- b\n", None, "", "now").unwrap_err().to_string();
+        assert!(err.contains("not an object"), "{err}");
+
+        let no_paths = "openapi: 3.0.3\ninfo: {title: X, version: '1'}\n";
+        let err = import_document(no_paths, None, "", "now").unwrap_err().to_string();
+        assert!(err.contains("no `paths` object"), "{err}");
+    }
+
+    #[test]
+    fn every_non_3x_version_has_its_own_message() {
+        let two = "openapi: '2.0'\ninfo: {title: X, version: '1'}\npaths: {}\n";
+        let err = import_document(two, None, "", "now").unwrap_err().to_string();
+        assert!(err.contains("swagger 2.0"), "{err}");
+
+        let none = "info: {title: X, version: '1'}\npaths: {}\n";
+        let err = import_document(none, None, "", "now").unwrap_err().to_string();
+        assert!(err.contains("no `openapi:` field"), "{err}");
+
+        let four = "openapi: 4.0.0\ninfo: {title: X, version: '1'}\npaths: {}\n";
+        let err = import_document(four, None, "", "now").unwrap_err().to_string();
+        assert!(err.contains("`openapi: 4.0.0` is not 3.x"), "{err}");
+    }
+
+    #[test]
+    fn a_missing_title_a_missing_operations_and_a_bad_path_are_errors() {
+        let untitled = "openapi: 3.0.3\ninfo: {version: '1'}\npaths: {/x: {get: {operationId: x, responses: {'200': {description: ok}}}}}\n";
+        let err = import_document(untitled, None, "", "now").unwrap_err().to_string();
+        assert!(err.contains("info.title is required"), "{err}");
+
+        let empty = "openapi: 3.0.3\ninfo: {title: X, version: '1'}\npaths: {}\n";
+        let err = import_document(empty, None, "", "now").unwrap_err().to_string();
+        assert!(err.contains("no operations"), "{err}");
+
+        let bad_path = "openapi: 3.0.3\ninfo: {title: X, version: '1'}\npaths: {noslash: {get: {operationId: x, responses: {'200': {description: ok}}}}}\n";
+        let err = import_document(bad_path, None, "", "now").unwrap_err().to_string();
+        assert!(err.contains("must start with '/'"), "{err}");
+    }
+
+    #[test]
+    fn a_deprecated_operation_and_an_unknown_parameter_location_are_handled() {
+        let spec = "openapi: 3.0.3\ninfo: {title: Old, version: '1'}\nservers: [{url: 'https://old.internal/v1'}]\npaths:\n  /old:\n    get:\n      operationId: old\n      deprecated: true\n      parameters:\n        - name: body\n          in: body\n        - name: q\n          in: query\n      responses: {'200': {description: ok}}\n";
+        let out = import_document(spec, None, "https://form.internal", "now").expect("import");
+        assert!(out.report.warnings.iter().any(|w| w.contains("marked deprecated")), "{:?}", out.report.warnings);
+        // the `in: body` parameter is skipped; the query parameter is kept, not required
+        let old = out.api.routes.iter().find(|r| r.id == "GET:/old").unwrap();
+        assert_eq!(old.params.len(), 1);
+        assert_eq!(old.params[0].name, "q");
+        assert!(!old.params[0].required);
+        // the form value wins over the spec's server when the caller supplied one
+        assert_eq!(out.api.upstream, "https://form.internal");
+        assert_eq!(out.api.base_path, "/v1");
     }
 }

@@ -635,6 +635,87 @@ paths:\n  /pets:\n    get:\n      operationId: listPets\n      responses:\n     
         assert_eq!(by_api.len(), 2, "two APIs have recorded calls");
         assert_eq!(store.call_totals().unwrap(), 3);
     }
+
+    #[test]
+    fn missing_rows_answer_none_rather_than_an_error() {
+        let mut store = Store::open_in_memory().expect("open");
+        let outcome = import_document(SPEC, None, "", "now").expect("import");
+        store.save(&outcome, SPEC).expect("save");
+        assert!(store.get("no-such-api").unwrap().is_none());
+        assert!(store.spec_text("no-such-api").unwrap().is_none());
+        assert!(store.consumer_for_key("isk_nope").unwrap().is_none());
+        assert!(store.get_version("no-such-api", 1).unwrap().is_none());
+        assert!(store.session_user("sess-nope", "now").unwrap().is_none());
+        assert!(store.user_by_id("u-nope").unwrap().is_none());
+        assert!(store.latest_deployed("no-such-api").unwrap().is_none());
+        store.create_user("u-1", "u1@localhost", "U1", "default", "viewer", "hash", "now").unwrap();
+        store.create_session("sess-1", "u-1", "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z").unwrap();
+        assert_eq!(store.session_user("sess-1", "2026-01-01T12:00:00Z").unwrap().unwrap().id, "u-1");
+        assert!(store.session_user("sess-1", "2026-01-03T00:00:00Z").unwrap().is_none(), "expired");
+    }
+
+    #[test]
+    fn a_database_from_before_tenancy_gains_the_tenant_column_on_open() {
+        let dir = std::env::temp_dir().join(format!("ironstone-store-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("old.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE apis (id TEXT PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL);
+                 CREATE TABLE versions (api_id TEXT NOT NULL, version INTEGER NOT NULL,
+                                        PRIMARY KEY (api_id, version));
+                 CREATE TABLE deployments (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                           api_id TEXT NOT NULL, version INTEGER NOT NULL);",
+            )
+            .unwrap();
+        }
+        let migrated = Store::open(&path).expect("open migrates the old schema");
+        for table in ["apis", "versions", "deployments"] {
+            let cols: Vec<String> = migrated
+                .conn
+                .prepare(&format!("PRAGMA table_info({table})"))
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .filter_map(|r| r.ok())
+                .collect();
+            assert!(cols.iter().any(|c| c == "tenant"), "{table} gained tenant: {cols:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deployments_are_counted_per_tenant_and_for_the_whole_estate() {
+        let mut store = Store::open_in_memory().expect("open");
+        let outcome = import_document(SPEC, None, "", "now").expect("import");
+        store.save(&outcome, SPEC).expect("save");
+        let mut d = NewDeployment {
+            tenant: "acme",
+            api_id: "pet-store",
+            version: 1,
+            target: "file",
+            reason: "first deploy",
+            actor: "dashboard",
+            requested_at: "2026-12-23T00:00:00Z",
+            finished_at: "2026-12-23T00:00:01Z",
+            ok: true,
+            http_status: None,
+            detail: "wrote 10 bytes",
+            gateway_ref: Some("acme/pets@v1"),
+        };
+        store.record_deployment(&d).unwrap();
+        d.ok = false;
+        d.tenant = "globex";
+        d.version = 1;
+        d.gateway_ref = None;
+        store.record_deployment(&d).unwrap();
+        assert_eq!(store.deployment_totals(None).unwrap(), (1, 1));
+        assert_eq!(store.deployment_totals(Some("acme")).unwrap(), (1, 0));
+        assert_eq!(store.deployment_totals(Some("globex")).unwrap(), (0, 1));
+        assert_eq!(store.deployment_totals(Some("nobody")).unwrap(), (0, 0));
+    }
 }
 
 impl Store {

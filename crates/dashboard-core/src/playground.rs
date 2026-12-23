@@ -349,6 +349,41 @@ paths:
         assert_eq!(Preset::parse("nope"), None);
         assert!(intp.summary().contains("quota"));
     }
+
+    #[test]
+    fn the_base_path_alone_is_the_root_and_every_switch_is_reported() {
+        let mut a = api();
+        a.base_path = "/v1".into();
+        a.routes[0].policies = crate::model::Policies {
+            auth_required: true,
+            rate_limit: None,
+            quota: Some(crate::model::Quota { requests: 10, period_seconds: 60 }),
+            spike_arrest: false,
+            cache: true,
+            otel: true,
+            cors: true,
+            validate_request: false,
+            mock: None,
+            pq_required: false,
+        };
+        let r = simulate(&a, Method::Get, "/v1/items/7", true, true);
+        assert_eq!(r.status, 200, "{:?}", r.trace);
+        for needle in ["quota", "cache", "otel", "cors"] {
+            assert!(r.trace.iter().any(|t| t.contains(needle)), "missing {needle}: {:?}", r.trace);
+        }
+        assert!(!r.trace.iter().any(|t| t.contains("rate_limit")));
+
+        // the base path on its own is "/" after stripping, and matches no route
+        let bare = simulate(&a, Method::Get, "/v1", true, true);
+        assert_eq!(bare.status, 404);
+
+        // otel off: the trace has no otel line at all
+        let mut b = api();
+        b.routes[0].policies.otel = false;
+        let r = simulate(&b, Method::Get, "/items/7", true, true);
+        assert_eq!(r.status, 200);
+        assert!(!r.trace.iter().any(|t| t.contains("otel")));
+    }
 }
 
 #[cfg(test)]

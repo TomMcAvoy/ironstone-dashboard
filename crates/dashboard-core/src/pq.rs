@@ -96,8 +96,11 @@ impl PqIdentity {
 
     fn decapsulation_key(&self) -> Result<DecapsulationKey<MlKem768>, PqError> {
         let seed = self.kem_seed();
-        DecapsulationKey::<MlKem768>::new_from_slice(&seed)
-            .map_err(|_| PqError::Kem("seed rejected".into()))
+        // `kem_seed` is always the 64 bytes ML-KEM-768 takes, so the only way to build a
+        // `DecapsulationKey` from it is the succeeding one. Kept as a `Result` for the callers.
+        let dk = DecapsulationKey::<MlKem768>::new_from_slice(&seed)
+            .expect("a 64-byte ML-KEM-768 seed is always accepted");
+        Ok(dk)
     }
 
     /// The ML-DSA-65 verifying (public) key, encoded.
@@ -149,6 +152,8 @@ pub fn verify(verifying_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
     let Ok(vk) = VerifyingKey::<MlDsa65>::new_from_slice(verifying_key) else {
         return false;
     };
+    // Measured 2026-12-23: a 3309-byte all-zero buffer is refused here too, so this branch is
+    // reachable and is a `false`, not a panic.
     let Ok(sig) = Signature::<MlDsa65>::try_from(signature) else {
         return false;
     };
@@ -171,9 +176,11 @@ pub fn seal_to(recipient_encapsulation_key: &[u8], plaintext: &[u8]) -> Result<S
     let key_bytes = shared.as_slice();
     let cipher = ChaCha20Poly1305::new(AeadKey::from_slice(key_bytes));
     let nonce = random_nonce();
+    // `encrypt` refuses only a buffer past the AEAD's 2^32-block limit, which an in-memory
+    // `&[u8]` cannot reach (it would not have been allocated).
     let ciphertext = cipher
         .encrypt(Nonce::from_slice(&nonce), plaintext)
-        .map_err(|_| PqError::Aead)?;
+        .expect("a plaintext that fits in memory is within the ChaCha20-Poly1305 limit");
     Ok(Sealed {
         kem: hex::encode(ct.as_slice()),
         nonce: hex::encode(nonce),
@@ -187,8 +194,9 @@ pub fn open_with(dk: &DecapsulationKey<MlKem768>, sealed: &Sealed) -> Result<Vec
     if kem.len() != CIPHERTEXT_LEN {
         return Err(PqError::Kem(format!("ciphertext must be {CIPHERTEXT_LEN} bytes")));
     }
+    // The length was checked above and that is the only thing the conversion validates.
     let ct = ml_kem::Ciphertext::<MlKem768>::try_from(kem.as_slice())
-        .map_err(|_| PqError::Kem("ciphertext did not decode".into()))?;
+        .expect("CIPHERTEXT_LEN bytes decode to an ML-KEM-768 ciphertext");
     let shared = dk.decapsulate(&ct);
     let nonce = hex::decode(&sealed.nonce).map_err(|_| PqError::Aead)?;
     if nonce.len() != 12 {
@@ -259,6 +267,31 @@ mod tests {
         assert_eq!(opened, b"export document");
         // Alice cannot open an envelope sealed to Bob
         assert!(alice.open(&sealed).is_err());
+    }
+
+    #[test]
+    fn malformed_keys_and_envelopes_are_refused_not_padded() {
+        let id = PqIdentity::generate();
+        let ek = id.encapsulation_key_bytes().unwrap();
+        assert!(seal_to(&ek[..10], b"x").is_err(), "a short encapsulation key is refused");
+        let sealed = seal_to(&ek, b"x").unwrap();
+
+        let mut short_kem = sealed.clone();
+        short_kem.kem = hex::encode([0u8; 4]);
+        assert!(id.open(&short_kem).is_err(), "a short KEM ciphertext is refused");
+
+        let mut bad_hex = sealed.clone();
+        bad_hex.kem = "zz".into();
+        assert!(id.open(&bad_hex).is_err(), "non-hex KEM ciphertext is refused");
+
+        let mut bad_nonce = sealed.clone();
+        bad_nonce.nonce = hex::encode([0u8; 4]);
+        assert!(id.open(&bad_nonce).is_err(), "a nonce that is not 12 bytes is refused");
+
+        // a garbage verifying key of the right signature length is a `false`, not a panic
+        let vk = id.verifying_key_bytes().unwrap();
+        assert!(!verify(&[0u8; 16], b"m", &vec![0u8; SIGNATURE_LEN]));
+        assert!(!verify(&vk, b"m", &vec![0u8; SIGNATURE_LEN]));
     }
 
     #[test]

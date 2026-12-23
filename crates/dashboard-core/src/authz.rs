@@ -165,32 +165,28 @@ impl DeployContext {
     }
 }
 
-fn engine() -> Result<&'static (PolicySet, Schema), String> {
-    static ENGINE: OnceLock<Result<(PolicySet, Schema), String>> = OnceLock::new();
-    let loaded = ENGINE.get_or_init(|| {
+fn engine() -> &'static (PolicySet, Schema) {
+    static ENGINE: OnceLock<(PolicySet, Schema)> = OnceLock::new();
+    // Both are `include_str!`d at build time, so a parse failure is a defect in the repository and
+    // not a runtime condition: it panics once, loudly, rather than turning every decision into an
+    // `Error` denial. `authz::tests::the_shared_policy_set_loads_and_names_its_policies` asserts
+    // that both parse.
+    ENGINE.get_or_init(|| {
         let (schema, _warnings) =
-            Schema::from_cedarschema_str(SCHEMA_TEXT).map_err(|e| format!("cedar schema: {e}"))?;
+            Schema::from_cedarschema_str(SCHEMA_TEXT).expect("the compiled-in Cedar schema parses");
         let policies =
-            PolicySet::from_str(POLICY_TEXT).map_err(|e| format!("cedar policy: {e}"))?;
-        Ok((policies, schema))
-    });
-    match loaded {
-        Ok(e) => Ok(e),
-        Err(e) => Err(e.clone()),
-    }
+            PolicySet::from_str(POLICY_TEXT).expect("the compiled-in Cedar policy set parses");
+        (policies, schema)
+    })
 }
 
 /// The ids of every policy in the compiled set — what `/authz` lists so an operator can see the
 /// rules that are actually loaded, not the ones in a document.
 pub fn policy_ids() -> Vec<String> {
-    match engine() {
-        Ok((policies, _)) => {
-            let mut ids: Vec<String> = policies.policies().map(|p| label(p)).collect();
-            ids.sort();
-            ids
-        }
-        Err(_) => Vec::new(),
-    }
+    let (policies, _) = engine();
+    let mut ids: Vec<String> = policies.policies().map(label).collect();
+    ids.sort();
+    ids
 }
 
 /// The name a policy is known by in the audit line: its `@id("…")` annotation, or its generated
@@ -202,17 +198,12 @@ fn label(policy: &cedar_policy::Policy) -> String {
         .unwrap_or_else(|| policy.id().to_string())
 }
 
-fn admin_user(actor: &Actor) -> Value {
-    json!({
-        "uid": { "type": "Ironstone::AdminUser", "id": actor.name },
-        "attrs": {
-            "tenant": "",
-            "roles": actor.roles,
-            "mfaEnabled": actor.mfa,
-            "active": actor.active,
-        },
-        "parents": [],
-    })
+/// As [`label`], for a policy id reported in an authorization response.
+fn label_of(policies: &PolicySet, id: &cedar_policy::PolicyId) -> String {
+    policies
+        .annotation(id, "id")
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| id.to_string())
 }
 
 fn tenant_entity(t: &TenantRef) -> Value {
@@ -263,10 +254,7 @@ fn uid(text: &str) -> Result<EntityUid, String> {
 /// The one place a Cedar decision is made. Anything that cannot be built or evaluated is an
 /// `Error`, which is a denial.
 fn evaluate(action: &str, principal: &str, resource: &str, entities: Value, context: Value) -> Decision {
-    let (policies, schema) = match engine() {
-        Ok(e) => e,
-        Err(e) => return Decision::error(e),
-    };
+    let (policies, schema) = engine();
     let action_uid = match uid(action) {
         Ok(u) => u,
         Err(e) => return Decision::error(e),
@@ -295,12 +283,7 @@ fn evaluate(action: &str, principal: &str, resource: &str, entities: Value, cont
     let policy_ids: Vec<String> = response
         .diagnostics()
         .reason()
-        .map(|id| {
-            policies
-                .annotation(id, "id")
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| id.to_string())
-        })
+        .map(|id| label_of(policies, id))
         .collect();
     match response.decision() {
         CedarDecision::Allow => Decision {
@@ -843,5 +826,66 @@ mod tests {
         let line = d.audit();
         assert!(line.starts_with("authz.decision=deny policy="), "{line}");
         assert!(line.contains("forbid-deploy-without-reason"), "{line}");
+    }
+
+    #[test]
+    fn the_error_outcome_renders_as_an_error_in_the_audit_line() {
+        let d = Decision::error("cedar context: bad");
+        assert_eq!(d.outcome_str(), "error");
+        assert_eq!(d.audit(), "authz.decision=error policy=- — cedar context: bad");
+        assert!(!d.is_allow());
+    }
+
+    #[test]
+    fn a_policy_without_an_annotation_is_known_by_its_generated_id() {
+        let bare = PolicySet::from_str("permit(principal, action, resource);").expect("policy");
+        let annotated = PolicySet::from_str("@id(\"named\")\npermit(principal, action, resource);")
+            .expect("policy");
+        let p = bare.policies().next().expect("one policy");
+        assert_eq!(label(p), p.id().to_string());
+        let q = annotated.policies().next().expect("one policy");
+        assert_eq!(label(q), "named");
+        // the same fallback, reached through the policy ids a response reports
+        assert_eq!(label_of(&bare, p.id()), p.id().to_string());
+        assert_eq!(label_of(&annotated, q.id()), "named");
+    }
+
+    #[test]
+    fn an_unbuildable_request_is_an_error_at_every_step() {
+        let user = "Ironstone::AdminUser::\"a\"";
+        let api = "Ironstone::Api::\"pets\"";
+        let ok_action = "Ironstone::Action::\"deploy\"";
+        // action, principal and resource must each be a valid entity uid
+        let d = evaluate("not a uid", user, api, json!({}), json!({}));
+        assert!(d.detail.contains("entity uid"), "{}", d.detail);
+        let d = evaluate(ok_action, "not a uid", api, json!({}), json!({}));
+        assert!(d.detail.contains("entity uid"), "{}", d.detail);
+        let d = evaluate(ok_action, user, "not a uid", json!({}), json!({}));
+        assert!(d.detail.contains("entity uid"), "{}", d.detail);
+
+        // an action the schema does not declare cannot have its context built (or a request made)
+        let bad_action = "Ironstone::Action::\"no-such-action\"";
+        let d = evaluate(bad_action, user, api, json!({}), json!({}));
+        assert_eq!(d.outcome, Outcome::Error, "{}", d.detail);
+        assert!(d.detail.contains("cedar context") || d.detail.contains("cedar request"), "{}", d.detail);
+
+        // entities must be an array of entity records in the schema's shape
+        let rollback_action = "Ironstone::Action::\"rollback\"";
+        let release = "Ironstone::Release::\"pets#3\"";
+        let ctx = json!({
+            "tenant": "acme", "tenantStatus": "Active", "mfa": true,
+            "reason": "r", "environment": "staging"
+        });
+        let d = evaluate(rollback_action, user, release, json!({"not": "an array"}), ctx.clone());
+        assert_eq!(d.outcome, Outcome::Error, "{}", d.detail);
+        assert!(d.detail.contains("cedar entities"), "{}", d.detail);
+
+        // a request whose principal or resource is not a type the schema knows
+        let d = evaluate(rollback_action, "Ironstone::Ghost::\"a\"", release, json!([]), ctx.clone());
+        assert_eq!(d.outcome, Outcome::Error, "{}", d.detail);
+        assert!(d.detail.contains("cedar request"), "{}", d.detail);
+        let d = evaluate(rollback_action, user, "Ironstone::Ghost::\"x\"", json!([]), ctx);
+        assert_eq!(d.outcome, Outcome::Error, "{}", d.detail);
+        assert!(d.detail.contains("cedar request"), "{}", d.detail);
     }
 }

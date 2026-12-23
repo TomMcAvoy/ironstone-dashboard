@@ -940,13 +940,13 @@ async fn apply_preset(
     let now = dashboard_core::now_rfc3339();
     {
         let store = st.store.lock().unwrap();
-        if let Some(api) = store.get(&id)? {
-            let p = preset.policies();
-            for r in &api.routes {
-                store.set_route_policies(&id, &r.id, &p, &now)?;
-            }
-            store.audit(&now, "dashboard", "api.preset", &id, &form.preset)?;
+        let p = preset.policies();
+        // The routes are the ones the API had when it was read above; a second read would only
+        // have a race to answer for.
+        for r in &api.routes {
+            store.set_route_policies(&id, &r.id, &p, &now)?;
         }
+        store.audit(&now, "dashboard", "api.preset", &id, &form.preset)?;
     }
     Ok(Redirect::to(&format!("/apis/{id}")).into_response())
 }
@@ -1017,9 +1017,9 @@ async fn spec_text(
         let store = st.store.lock().unwrap();
         store.spec_text(&id)?
     };
-    let Some(text) = text else {
-        return Ok(not_found(&format!("no API with id '{id}'")));
-    };
+    // `store.get` above proved the row exists and `spec_text` is NOT NULL on the same row, so
+    // there is no "API without a spec" state to answer 404 for.
+    let text = text.unwrap_or_default();
     Ok((
         StatusCode::OK,
         [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
@@ -1785,12 +1785,12 @@ fn refused(title: &str, msg: &str, back: &str) -> Response {
 /// Stamp the release block onto a document and render it to the exact text that is hashed and
 /// delivered.
 fn stamp_release(mut doc: serde_json::Value, version: i64, reason: &str) -> String {
-    if let Some(o) = doc.as_object_mut() {
-        o.insert(
-            "release".to_string(),
-            serde_json::json!({ "version": version, "reason": reason }),
-        );
-    }
+    // `export_document` builds an object; there is no other shape it can return.
+    let o = doc.as_object_mut().expect("the provisioning document is a JSON object");
+    o.insert(
+        "release".to_string(),
+        serde_json::json!({ "version": version, "reason": reason }),
+    );
     document_text(&doc)
 }
 
@@ -1934,29 +1934,30 @@ struct Delivered {
     decision: dashboard_core::AuthzDecision,
 }
 
-/// Authorize, record a new immutable version and deliver it. `None` when the API does not exist.
+/// Authorize, record a new immutable version and deliver it.
 ///
 /// Order matters and is the point of the function: **authorize first, record second, deliver
 /// third**. A refusal never creates a version and never touches the target. The store mutex is
 /// held only around database work — never across the delivery, which may be a network call.
+///
+/// The caller has already read the API (it needs the document), so it is passed in: there is no
+/// "API vanished" state for this function to answer, and none of the callers can be handed a
+/// delivery for an API that does not exist.
 fn deliver(
     st: &Arc<AppState>,
     headers: &HeaderMap,
-    api_id: &str,
+    api: &dashboard_core::Api,
     doc: serde_json::Value,
     reason: &str,
     action: &str,
-) -> Result<Option<Delivered>, AppError> {
-    let (api, tenant, version, text, sha) = {
+) -> Result<Delivered, AppError> {
+    let api_id = api.id.as_str();
+    let (tenant, version, text, sha) = {
         let store = st.store.lock().unwrap();
-        let Some(api) = store.get(api_id)? else {
-            return Ok(None);
-        };
         let version = store.next_version(api_id)?;
         let text = stamp_release(doc, version, reason);
         let sha = sha256_hex(&text);
-        let tenant = api.tenant.clone();
-        (api, tenant, version, text, sha)
+        (api.tenant.clone(), version, text, sha)
     };
 
     // Both engines decide: Cedar on attributes (MFA, reason, tenant status, approval) and the
@@ -1965,11 +1966,11 @@ fn deliver(
     let actor = actor_ctx.name.clone();
     let mode = authz_mode(st);
     if let Some(decision) = require_session(st, &principal, action, api_id) {
-        return Ok(Some(Delivered {
+        return Ok(Delivered {
             version: None,
             outcome: None,
             decision,
-        }));
+        });
     }
     let tenant_ref = dashboard_core::authz::TenantRef::active(&tenant);
     let api_ref = dashboard_core::authz::ApiRef {
@@ -2032,11 +2033,11 @@ fn deliver(
         )?;
     }
     if !decision.is_allow() && mode == dashboard_core::AuthzMode::Enforce {
-        return Ok(Some(Delivered {
+        return Ok(Delivered {
             version: None,
             outcome: None,
             decision,
-        }));
+        });
     }
 
     {
@@ -2082,11 +2083,11 @@ fn deliver(
             &format!("v{version} to {} — {}", st.target.describe(), outcome.detail),
         )?;
     }
-    Ok(Some(Delivered {
+    Ok(Delivered {
         version: Some(version),
         outcome: Some(outcome),
         decision,
-    }))
+    })
 }
 
 /// While enforcing, a change needs a session: the settings actor is a dual-run fallback, not an
@@ -2322,26 +2323,20 @@ async fn deploy_api(
         Ok(r) => r,
         Err(e) => return Ok(refused("Deployment refused", &e, &back)),
     };
-    let doc = {
+    let (api, doc) = {
         let store = st.store.lock().unwrap();
         match store.get(&id)? {
-            Some(api) => export_document(&api),
+            Some(api) => (api.clone(), export_document(&api)),
             None => return Ok(not_found(&format!("no API with id '{id}'"))),
         }
     };
-    match deliver(&st, &headers, &id, doc, &reason, "deploy")? {
-        None => Ok(not_found(&format!("no API with id '{id}'"))),
-        Some(d) if d.version.is_none() => Ok(forbidden("Deployment denied", &d.decision, &back)),
-        Some(d) => {
-            let v = d.version.unwrap_or_default();
-            let ok = d.outcome.map(|o| o.ok).unwrap_or(false);
-            Ok(Redirect::to(&format!(
-                "/apis/{id}?deployed={v}&ok={}",
-                if ok { 1 } else { 0 }
-            ))
-            .into_response())
-        }
+    let d = deliver(&st, &headers, &api, doc, &reason, "deploy")?;
+    if d.version.is_none() {
+        return Ok(forbidden("Deployment denied", &d.decision, &back));
     }
+    let v = d.version.unwrap_or_default();
+    let ok = d.outcome.map(|o| o.ok).unwrap_or(false);
+    Ok(Redirect::to(&format!("/apis/{id}?deployed={v}&ok={}", if ok { 1 } else { 0 })).into_response())
 }
 
 #[derive(Deserialize)]
@@ -2363,9 +2358,12 @@ async fn rollback_api(
         Ok(r) => r,
         Err(e) => return Ok(refused("Rollback refused", &e, &back)),
     };
-    let old = {
+    let (api, old) = {
         let store = st.store.lock().unwrap();
-        store.get_version(&id, form.version)?
+        (store.get(&id)?, store.get_version(&id, form.version)?)
+    };
+    let Some(api) = api else {
+        return Ok(not_found(&format!("no API with id '{id}'")));
     };
     let Some(old) = old else {
         return Ok(not_found(&format!(
@@ -2376,19 +2374,13 @@ async fn rollback_api(
     let doc: serde_json::Value =
         serde_json::from_str(&old.doc_json).unwrap_or_else(|_| serde_json::json!({}));
     let why = format!("rollback to v{}: {}", form.version, reason);
-    match deliver(&st, &headers, &id, doc, &why, "rollback")? {
-        None => Ok(not_found(&format!("no API with id '{id}'"))),
-        Some(d) if d.version.is_none() => Ok(forbidden("Rollback denied", &d.decision, &back)),
-        Some(d) => {
-            let v = d.version.unwrap_or_default();
-            let ok = d.outcome.map(|o| o.ok).unwrap_or(false);
-            Ok(Redirect::to(&format!(
-                "/apis/{id}?deployed={v}&ok={}",
-                if ok { 1 } else { 0 }
-            ))
-            .into_response())
-        }
+    let d = deliver(&st, &headers, &api, doc, &why, "rollback")?;
+    if d.version.is_none() {
+        return Ok(forbidden("Rollback denied", &d.decision, &back));
     }
+    let v = d.version.unwrap_or_default();
+    let ok = d.outcome.map(|o| o.ok).unwrap_or(false);
+    Ok(Redirect::to(&format!("/apis/{id}?deployed={v}&ok={}", if ok { 1 } else { 0 })).into_response())
 }
 
 #[derive(Deserialize)]
@@ -2426,16 +2418,17 @@ async fn deploy_all(
     };
     let mut rows: Vec<(String, String, i64, bool, String)> = Vec::new();
     for (tenant, id) in &ids {
-        let doc = {
+        let api = {
             let store = st.store.lock().unwrap();
-            store.get(id)?.map(|a| export_document(&a))
+            store.get(id)?
         };
-        let Some(doc) = doc else { continue };
-        if let Some(d) = deliver(&st, &headers, id, doc, &reason, "deploy")? {
-            match (d.version, d.outcome) {
-                (Some(v), Some(out)) => rows.push((tenant.clone(), id.clone(), v, out.ok, out.detail)),
-                _ => rows.push((tenant.clone(), id.clone(), 0, false, d.decision.audit())),
-            }
+        // The list was read moments ago; an API deleted since then is simply not part of this run.
+        let Some(api) = api else { continue };
+        let doc = export_document(&api);
+        let d = deliver(&st, &headers, &api, doc, &reason, "deploy")?;
+        match (d.version, d.outcome) {
+            (Some(v), Some(out)) => rows.push((tenant.clone(), id.clone(), v, out.ok, out.detail)),
+            _ => rows.push((tenant.clone(), id.clone(), 0, false, d.decision.audit())),
         }
     }
     let ok = rows.iter().filter(|r| r.3).count();
@@ -2990,9 +2983,9 @@ async fn login_submit(
     }
     let mut resp = Redirect::to("/authz").into_response();
     let cookie = format!("{SESSION_COOKIE}={sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age=43200");
-    if let Ok(v) = HeaderValue::from_str(&cookie) {
-        resp.headers_mut().insert(header::SET_COOKIE, v);
-    }
+    // The session id is hex and the rest is literal: the value is always a valid header.
+    let v = HeaderValue::from_str(&cookie).expect("the session cookie is ASCII");
+    resp.headers_mut().insert(header::SET_COOKIE, v);
     Ok(resp)
 }
 
@@ -3008,9 +3001,8 @@ async fn logout(
     }
     let mut resp = Redirect::to("/login").into_response();
     let cookie = format!("{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0");
-    if let Ok(v) = HeaderValue::from_str(&cookie) {
-        resp.headers_mut().insert(header::SET_COOKIE, v);
-    }
+    let v = HeaderValue::from_str(&cookie).expect("the clearing cookie is ASCII");
+    resp.headers_mut().insert(header::SET_COOKIE, v);
     Ok(resp)
 }
 
@@ -3920,6 +3912,177 @@ mod http_tests {
         let (st, _, page) = send(&h.app, get("/consumers", "")).await;
         assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
         assert!(page.contains("Something went wrong"), "the 500 page: {page}");
+    }
+
+    #[tokio::test]
+    async fn home_lists_own_apis_hides_other_tenants_under_enforce_and_authz_samples_decisions() {
+        let h = harness();
+        let cookie = login(&h.app).await;
+        import_pets(&h.app, &cookie).await;
+        let (st, _, _) = send(
+            &h.app,
+            post(
+                "/apis/import",
+                form(&[("spec", &petstore()), ("id", "pets-acme"), ("tenant", "acme")]),
+                &cookie,
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+
+        // home renders the recent-APIs table: a row per API with title, version and upstream
+        let (st, _, home) = send(&h.app, get("/", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(home.contains("/apis/pets"), "home links each API");
+        assert!(home.contains("Pet Store"), "home shows the title");
+        assert!(home.contains("https://pets.internal"), "home shows the upstream");
+        assert!(home.contains("pets-acme"), "would_deny does not hide a tenant's API on home");
+
+        // /authz evaluates its sample decisions against an API that exists
+        let (st, _, page) = send(&h.app, get("/authz", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(page.contains("Sample decisions"));
+        assert!(page.contains("the configured actor, MFA on, a reason given"));
+        assert!(page.contains("a viewer attempted a deploy"));
+        assert!(page.contains("allowed by Cedar"), "an allow is rendered");
+        assert!(page.contains("deny"), "a deny is rendered");
+
+        // under enforce the home page filters too
+        let (st, _, _) = send(&h.app, post("/authz/settings", form(&[("mode", "enforce")]), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        let (_, _, home) = send(&h.app, get("/", &cookie)).await;
+        assert!(home.contains("/apis/pets"), "own API on home");
+        assert!(!home.contains("pets-acme"), "the other tenant's API is hidden on home too");
+    }
+
+    #[tokio::test]
+    async fn the_deployment_banner_shows_and_version_pages_diff_documents() {
+        let h = harness();
+        let cookie = login(&h.app).await;
+        import_pets(&h.app, &cookie).await;
+        let (st, _, _) = send(&h.app, post("/apis/pets/status", form(&[("status", "published")]), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        let (st, _, _) = send(&h.app, post("/apis/pets/deploy", form(&[("reason", "first deploy worth diffing")]), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+
+        // the API page says what the gateway is serving
+        let (st, _, page) = send(&h.app, get("/apis/pets", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(page.contains("The gateway is serving"), "{page}");
+        assert!(page.contains("default/pets@v1"), "the gateway ref is shown: {page}");
+
+        // change the upstream and deploy again: v2's page diffs it against v1
+        let (st, _, _) = send(&h.app, post("/apis/pets/upstream", form(&[("upstream", "https://pets-v2.internal")]), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        let (st, _, _) = send(&h.app, post("/apis/pets/deploy", form(&[("reason", "second deploy moves upstream")]), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        let (st, _, page) = send(&h.app, get("/apis/pets/versions/2", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(page.contains("api.upstream"), "the diff names the changed field: {page}");
+        let (st, _, page) = send(&h.app, get("/apis/pets/versions/1", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(page.contains("first version"), "{page}");
+
+        // the same document deployed again: "no change against v2"
+        let (st, _, _) = send(&h.app, post("/apis/pets/deploy", form(&[("reason", "same document deployed again")]), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        let (st, _, page) = send(&h.app, get("/apis/pets/versions/3", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(page.contains("No change against v2"), "{page}");
+
+        // a corrupted document in the store: the page says so instead of failing, and shows the raw text
+        {
+            let store = h.state.store.lock().unwrap();
+            for v in [1_i64, 2] {
+                store
+                    .conn()
+                    .execute(
+                        "UPDATE versions SET doc_json = 'not json' WHERE api_id = 'pets' AND version = ?1",
+                        [v],
+                    )
+                    .unwrap();
+            }
+        }
+        let (st, _, page) = send(&h.app, get("/apis/pets/versions/3", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(page.contains("previous version is not readable"), "{page}");
+        let (st, _, page) = send(&h.app, get("/apis/pets/versions/2", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(page.contains("this version is not readable"), "{page}");
+        assert!(page.contains("not json"), "the raw document text is shown: {page}");
+    }
+
+    #[tokio::test]
+    async fn mutations_on_a_missing_api_answer_404_or_redirect_without_effect() {
+        let h = harness();
+        let cookie = login(&h.app).await;
+        // a preset on an API that does not exist: 404 (and an unknown preset is a 400 before that)
+        let (st, _, _) = send(&h.app, post("/apis/nope/preset", form(&[("preset", "public")]), &cookie)).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        for path in ["/apis/nope/clone", "/apis/nope/deploy", "/apis/nope/rollback"] {
+            let body = form(&[("reason", "a reason long enough"), ("version", "1")]);
+            let (st, _, page) = send(&h.app, post(path, body, &cookie)).await;
+            assert_eq!(st, StatusCode::NOT_FOUND, "{path}: {page}");
+        }
+        let (st, _, _) = send(&h.app, get("/apis/nope/spec", &cookie)).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        // an API that exists with a version that does not
+        import_pets(&h.app, &cookie).await;
+        let (st, _, page) = send(&h.app, post("/apis/pets/rollback", form(&[("version", "7"), ("reason", "a reason long enough")]), &cookie)).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{page}");
+        assert!(page.contains("no version v7"), "{page}");
+
+        // a consumer with no API needs no subscription
+        let (st, _, _) = send(&h.app, post("/consumers", form(&[("name", "NoApi")]), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        assert_eq!(h.state.store.lock().unwrap().list_consumers().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_admin_without_mfa_is_refused_the_signed_export_under_enforce() {
+        let h = harness();
+        let cookie = login(&h.app).await;
+        import_pets(&h.app, &cookie).await;
+        let (st, _, _) = send(&h.app, post("/authz/settings", form(&[("mode", "enforce")]), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        // The same admin, with MFA off: it can still view the API, but export_signed is a write.
+        {
+            let store = h.state.store.lock().unwrap();
+            store.set_user_mfa("u-admin", false).unwrap();
+        }
+        let (st, _, page) = send(&h.app, get("/apis/pets/export.sig", &cookie)).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{page}");
+        assert!(page.contains("Signed export denied"), "{page}");
+        assert!(page.contains("forbid-write-without-mfa") || page.contains("mfa"), "{page}");
+        // the unsigned export is a read and is still served
+        let (st, _, _) = send(&h.app, get("/apis/pets/export.json", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn seeding_again_writes_the_api_tenant_tuple_and_skips_a_non_admin_user() {
+        let h = harness();
+        let cookie = login(&h.app).await;
+        import_pets(&h.app, &cookie).await;
+        {
+            let store = h.state.store.lock().unwrap();
+            store
+                .create_user(
+                    "u-viewer",
+                    "viewer@localhost",
+                    "Viewer",
+                    "default",
+                    "viewer",
+                    &dashboard_core::hash_password("viewer-pw"),
+                    &dashboard_core::now_rfc3339(),
+                )
+                .unwrap();
+        }
+        seed_authz(&h.state);
+        let rels = h.state.relations.lock().unwrap();
+        assert!(rels.check("user:admin@localhost", "viewer", "api:pets"), "the tenant admin is the API's viewer");
+        assert!(!rels.check("user:viewer@localhost", "viewer", "api:pets"), "a viewer-only user is not");
     }
 
     #[test]

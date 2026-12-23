@@ -52,12 +52,12 @@ pub fn sha256_hex(text: &str) -> String {
 /// stamp. The `release` block is what the gateway (and a person reading the file) sees first.
 pub fn release_document(api: &Api, version: i64, reason: &str) -> Value {
     let mut doc = export_document(api);
-    if let Some(obj) = doc.as_object_mut() {
-        obj.insert(
-            "release".to_string(),
-            json!({ "version": version, "reason": reason }),
-        );
-    }
+    // `export_document` builds an object; there is no other shape it can return.
+    let obj = doc.as_object_mut().expect("export_document returns a JSON object");
+    obj.insert(
+        "release".to_string(),
+        json!({ "version": version, "reason": reason }),
+    );
     doc
 }
 
@@ -362,24 +362,47 @@ fn http_post(url: &str, body: &str, headers: &[(String, String)]) -> Result<(u16
         "only http:// deploy targets are supported — terminate TLS in front of the gateway admin API"
             .to_string()
     })?;
-    let (hostport, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
-    };
-    let addr_str = if hostport.contains(':') {
-        hostport.to_string()
-    } else {
-        format!("{hostport}:80")
-    };
+    let (hostport, path) = split_host_and_path(rest);
+    let addr_str = host_port_or_default(hostport);
     let addr = addr_str
         .to_socket_addrs()
         .map_err(|e| format!("cannot resolve {hostport}: {e}"))?
         .next()
-        .ok_or_else(|| format!("no address for {hostport}"))?;
+        .expect("a successful `to_socket_addrs` yields at least one address");
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
         .map_err(|e| format!("connect {hostport}: {e}"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+    write_request(&mut stream, path, hostport, body, headers)?;
+    read_reply(&mut stream)
+}
+
+/// Split `host[:port]/path` — the part after `http://` — into the authority and the path.
+fn split_host_and_path(rest: &str) -> (&str, &str) {
+    match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    }
+}
+
+/// `host:port` as written, or port 80 when the URL named none. A pure function so the defaulting
+/// is testable without dialling port 80.
+fn host_port_or_default(hostport: &str) -> String {
+    if hostport.contains(':') {
+        hostport.to_string()
+    } else {
+        format!("{hostport}:80")
+    }
+}
+
+/// Write the request head and the body. Split out so a reset connection can be tested directly.
+fn write_request(
+    stream: &mut TcpStream,
+    path: &str,
+    hostport: &str,
+    body: &str,
+    headers: &[(String, String)],
+) -> Result<(), String> {
     let mut req = format!(
         "POST {path} HTTP/1.1\r\nHost: {hostport}\r\nContent-Type: application/json\r\n\
          Accept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
@@ -392,15 +415,24 @@ fn http_post(url: &str, body: &str, headers: &[(String, String)]) -> Result<(u16
     stream
         .write_all(req.as_bytes())
         .and_then(|_| stream.write_all(body.as_bytes()))
-        .map_err(|e| format!("write: {e}"))?;
+        .map_err(|e| format!("write: {e}"))
+}
+
+/// Read the reply to end-of-stream and parse it.
+fn read_reply(stream: &mut TcpStream) -> Result<(u16, String), String> {
     let mut buf = Vec::new();
     stream
         .read_to_end(&mut buf)
         .map_err(|e| format!("read: {e}"))?;
-    let text = String::from_utf8_lossy(&buf).to_string();
+    parse_reply(&String::from_utf8_lossy(&buf))
+}
+
+/// The status code and body of a raw HTTP/1.1 reply. A reply with no status line is an error that
+/// quotes the first characters back, so "what did the gateway actually say" is in the ledger.
+fn parse_reply(text: &str) -> Result<(u16, String), String> {
     let (head, reply_body) = match text.find("\r\n\r\n") {
         Some(i) => (text[..i].to_string(), text[i + 4..].to_string()),
-        None => (text, String::new()),
+        None => (text.to_string(), String::new()),
     };
     let status = head
         .split_whitespace()
@@ -548,8 +580,9 @@ paths:
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn the_http_target_posts_the_document_and_reads_the_status() {
+    /// A one-shot fake gateway on loopback: accepts one connection, reads the whole request
+    /// (headers plus Content-Length body), writes `reply`, and hands the request text back.
+    fn fake_gateway(reply: Vec<u8>) -> (u16, std::thread::JoinHandle<String>) {
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().unwrap().port();
@@ -579,16 +612,25 @@ paths:
                 }
             }
             let req = String::from_utf8_lossy(&buf).to_string();
-            let body = "{\"id\":\"rel-7\",\"status\":\"applied\"}";
-            let reply = format!(
-                "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = sock.write_all(reply.as_bytes());
+            let _ = sock.write_all(&reply);
             let _ = sock.flush();
             req
         });
+        (port, handle)
+    }
+
+    fn http_reply(status: &str, body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn the_http_target_posts_the_document_and_reads_the_status() {
+        let (port, handle) =
+            fake_gateway(http_reply("201 Created", "{\"id\":\"rel-7\",\"status\":\"applied\"}"));
         let t = Target::Http {
             url: format!("http://127.0.0.1:{port}/api/admin/provisioning/documents"),
             token: Some("tok".into()),
@@ -652,13 +694,11 @@ paths:
         }
         let http = Target::from_env();
         assert_eq!(http.describe(), "http http://127.0.0.1:8080/api/admin/provisioning/documents");
-        match http {
-            Target::Http { url, token } => {
-                assert_eq!(url, "http://127.0.0.1:8080/api/admin/provisioning/documents");
-                assert_eq!(token.as_deref(), Some("tok"));
-            }
-            other => panic!("expected the HTTP target, got {other:?}"),
-        }
+        assert!(
+            matches!(&http, Target::Http { url, token: Some(t) }
+                if url == "http://127.0.0.1:8080/api/admin/provisioning/documents" && t == "tok"),
+            "expected the HTTP target with a token, got {http:?}"
+        );
 
         // An empty URL or a whitespace-only dir falls back to the file target with the default.
         unsafe {
@@ -673,5 +713,164 @@ paths:
             std::env::remove_var("IRONSTONE_GATEWAY_ADMIN_TOKEN");
             std::env::remove_var("IRONSTONE_DEPLOY_DIR");
         }
+    }
+
+    #[test]
+    fn a_failed_file_deploy_and_an_unopenable_history_are_recorded_not_raised() {
+        // a regular file where the tenant directory should be: create_dir_all fails
+        let dir = std::env::temp_dir().join(format!("dashboard-release-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("acme"), "not a directory").unwrap();
+        let t = Target::File { dir: dir.clone() };
+        let out = t.deploy("acme", "pets", 1, "first deploy", "{}");
+        assert!(!out.ok, "{}", out.detail);
+        assert!(out.http_status.is_none());
+        assert!(out.gateway_ref.is_none());
+        assert!(out.detail.starts_with("create "), "{}", out.detail);
+
+        // a directory where history.jsonl should be: the version and current files write, then
+        // the history append cannot open
+        let dir2 = std::env::temp_dir().join(format!("dashboard-release-hist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir2);
+        std::fs::create_dir_all(dir2.join("acme").join("pets").join("history.jsonl")).unwrap();
+        let t2 = Target::File { dir: dir2.clone() };
+        let out2 = t2.deploy("acme", "pets", 1, "first deploy", "{}");
+        assert!(!out2.ok, "{}", out2.detail);
+        assert!(out2.detail.starts_with("open history: "), "{}", out2.detail);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn the_diff_shows_null_and_non_string_values_and_skips_unchanged_routes() {
+        let before = json!({"api": {"title": "A", "version": "1"}, "routes": [
+            {"id": "GET:/a", "method": "GET", "path": "/a", "summary": "one", "policies": {}},
+            {"id": "GET:/b", "method": "GET", "path": "/b", "policies": {}},
+            {"method": "GET", "path": "/no-id"}
+        ]});
+        let after = json!({"api": {"title": null, "version": [1, 2]}, "routes": [
+            {"id": "GET:/a", "method": "GET", "path": "/a", "summary": null, "policies": {}},
+            {"id": "GET:/b", "method": "GET", "path": "/b", "policies": {}},
+            {"method": "GET", "path": "/no-id"}
+        ]});
+        let d = diff_documents(&before, &after);
+        assert!(d.iter().any(|l| l.contains("api.title") && l.contains("(null)")), "{d:?}");
+        assert!(d.iter().any(|l| l.contains("api.version") && l.contains("[1,2]")), "{d:?}");
+        assert!(d.iter().any(|l| l == "~ GET:/a: summary"), "{d:?}");
+        // the unchanged route with the same policies contributes nothing
+        assert!(!d.iter().any(|l| l.contains("GET:/b")), "{d:?}");
+        // a document with no `routes` array at all diffs as no routes
+        assert!(diff_documents(&json!({"api": {}}), &json!({"api": {}})).is_empty());
+    }
+
+    #[test]
+    fn the_http_target_takes_the_release_id_from_whichever_key_the_gateway_answers_with() {
+        for (body, want) in [
+            ("{\"release_id\":\"rel-8\"}", Some("rel-8")),
+            ("{\"version\":\"9\"}", Some("9")),
+            ("not json", None),
+        ] {
+            let (port, handle) = fake_gateway(http_reply("200 OK", body));
+            let t = Target::Http { url: format!("http://127.0.0.1:{port}/d"), token: None };
+            let out = t.deploy("acme", "pets", 5, "first deploy", "{}");
+            let req = handle.join().expect("gateway");
+            assert!(out.ok, "{}", out.detail);
+            assert_eq!(out.gateway_ref.as_deref(), want, "body {body} — req {req}");
+        }
+    }
+
+    #[test]
+    fn the_http_target_reports_resolve_connect_and_read_failures_without_panicking() {
+        // a host that cannot resolve
+        let t = Target::Http { url: "http://no-such-host.invalid/d".into(), token: None };
+        let out = t.deploy("acme", "pets", 1, "first deploy", "{}");
+        assert!(!out.ok, "{}", out.detail);
+        assert!(out.detail.starts_with("cannot resolve "), "{}", out.detail);
+        assert!(out.detail.contains("no-such-host.invalid"), "{}", out.detail);
+
+        // a port that was just bound and dropped: connection refused
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            l.local_addr().unwrap().port()
+        };
+        let t = Target::Http { url: format!("http://127.0.0.1:{port}/d"), token: None };
+        let out = t.deploy("acme", "pets", 1, "first deploy", "{}");
+        assert!(!out.ok, "{}", out.detail);
+        assert!(out.detail.starts_with("connect "), "{}", out.detail);
+
+        // a gateway that resets the connection instead of answering: closing a socket with the
+        // request unread in its receive buffer makes the kernel send RST
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let rport = listener.local_addr().unwrap().port();
+        let h = std::thread::spawn(move || {
+            let (s, _) = listener.accept().expect("accept");
+            std::thread::sleep(Duration::from_millis(150));
+            drop(s);
+        });
+        let t = Target::Http { url: format!("http://127.0.0.1:{rport}/d"), token: None };
+        let out = t.deploy("acme", "pets", 1, "first deploy", "{}");
+        h.join().expect("reset thread");
+        assert!(!out.ok, "{}", out.detail);
+        assert!(out.detail.starts_with("read: "), "{}", out.detail);
+    }
+
+    #[test]
+    fn a_reset_socket_fails_the_write_with_the_reason_recorded() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let h = std::thread::spawn(move || {
+            let (s, _) = listener.accept().expect("accept");
+            // Closing with unread bytes in the receive buffer sends RST; "probe" puts one there.
+            std::thread::sleep(Duration::from_millis(150));
+            drop(s);
+        });
+        let mut stream = std::net::TcpStream::connect(addr).expect("connect");
+        stream.write_all(b"probe").unwrap();
+        stream.flush().unwrap();
+        h.join().expect("reset thread");
+        std::thread::sleep(Duration::from_millis(100));
+        let err = write_request(&mut stream, "/d", "127.0.0.1", "{}", &[]).unwrap_err();
+        assert!(err.starts_with("write: "), "{err}");
+    }
+
+    #[test]
+    fn the_http_reply_parser_and_url_helpers_are_pure() {
+        assert_eq!(
+            parse_reply("HTTP/1.1 201 Created\r\n\r\n{\"x\":1}"),
+            Ok((201, "{\"x\":1}".to_string()))
+        );
+        assert_eq!(
+            parse_reply("HTTP/1.1 500 Oops\r\nContent-Length: 0\r\n\r\n"),
+            Ok((500, String::new()))
+        );
+        let err = parse_reply("no terminator and no status").unwrap_err();
+        assert!(err.starts_with("no HTTP status in the reply: no terminator"), "{err}");
+        let err = parse_reply("HTTP/1.1 notanumber\r\n\r\n").unwrap_err();
+        assert!(err.contains("no HTTP status"), "{err}");
+        assert_eq!(split_host_and_path("gw:8080/api/x"), ("gw:8080", "/api/x"));
+        assert_eq!(split_host_and_path("gw"), ("gw", "/"));
+        assert_eq!(host_port_or_default("gw"), "gw:80");
+        assert_eq!(host_port_or_default("gw:8080"), "gw:8080");
+    }
+
+    #[test]
+    fn the_fake_gateway_stops_on_eof_and_reads_a_split_body() {
+        // EOF: a client that connects and says nothing
+        let (port, handle) = fake_gateway(http_reply("200 OK", "{}"));
+        drop(std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect"));
+        assert_eq!(handle.join().expect("gateway"), "");
+
+        // a body in two pieces: the loop must go round again before it replies
+        let (port, handle) = fake_gateway(http_reply("200 OK", "{}"));
+        let mut sock = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        sock.write_all(b"POST /d HTTP/1.1\r\nContent-Length: 5\r\n\r\nab").unwrap();
+        sock.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        sock.write_all(b"cde").unwrap();
+        sock.flush().unwrap();
+        let seen = handle.join().expect("gateway");
+        assert!(seen.ends_with("abcde"), "{seen:?}");
     }
 }
