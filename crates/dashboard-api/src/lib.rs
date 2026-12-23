@@ -332,11 +332,15 @@ fn not_found(msg: &str) -> Response {
 
 // ----------------------------------------------------------------- routes ----
 
-async fn home(State(st): State<Arc<AppState>>) -> Result<Html<String>, AppError> {
+async fn home(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Result<Html<String>, AppError> {
     let (stats, apis) = {
         let store = st.store.lock().unwrap();
         (store.stats()?, store.list()?)
     };
+    let apis: Vec<_> = apis
+        .into_iter()
+        .filter(|a| view_denial(&st, &headers, &a.id, &a.tenant).is_none())
+        .collect();
     let body = html! {
         h1 { "Ironstone Dashboard" }
         p .lede { "Build gateway APIs from OpenAPI specs: import a spec, review the routes, choose the policies, export the provisioning document." }
@@ -382,11 +386,15 @@ async fn home(State(st): State<Arc<AppState>>) -> Result<Html<String>, AppError>
     Ok(Html(page("Overview", body)))
 }
 
-async fn apis_list(State(st): State<Arc<AppState>>) -> Result<Html<String>, AppError> {
+async fn apis_list(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Result<Html<String>, AppError> {
     let apis = {
         let store = st.store.lock().unwrap();
         store.list()?
     };
+    let apis: Vec<_> = apis
+        .into_iter()
+        .filter(|a| view_denial(&st, &headers, &a.id, &a.tenant).is_none())
+        .collect();
     let body = html! {
         div .row {
             h1 { "APIs" }
@@ -537,6 +545,7 @@ struct WarningsQuery {
 
 async fn api_detail(
     State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<WarningsQuery>,
 ) -> Result<Response, AppError> {
@@ -552,6 +561,9 @@ async fn api_detail(
     let Some(api) = api else {
         return Ok(not_found(&format!("no API with id '{id}'")));
     };
+    if let Some(d) = view_denial(&st, &headers, &api.id, &api.tenant) {
+        return Ok(forbidden("Not visible", &d, "/apis"));
+    }
     let body = html! {
         p .crumb { a href="/apis" { "APIs" } " / " span .mono { (api.id) } }
         div .row {
@@ -940,6 +952,7 @@ async fn apply_preset(
 
 async fn export_json(
     State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Response, AppError> {
     let api = {
@@ -949,6 +962,9 @@ async fn export_json(
     let Some(api) = api else {
         return Ok(not_found(&format!("no API with id '{id}'")));
     };
+    if let Some(d) = view_denial(&st, &headers, &api.id, &api.tenant) {
+        return Ok(forbidden("Not visible", &d, "/apis"));
+    }
     let doc = export_document(&api);
     Ok((
         StatusCode::OK,
@@ -960,6 +976,7 @@ async fn export_json(
 
 async fn export_yaml_route(
     State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Response, AppError> {
     let api = {
@@ -969,6 +986,9 @@ async fn export_yaml_route(
     let Some(api) = api else {
         return Ok(not_found(&format!("no API with id '{id}'")));
     };
+    if let Some(d) = view_denial(&st, &headers, &api.id, &api.tenant) {
+        return Ok(forbidden("Not visible", &d, "/apis"));
+    }
     Ok((
         StatusCode::OK,
         [(header::CONTENT_TYPE, "application/yaml; charset=utf-8")],
@@ -979,8 +999,19 @@ async fn export_yaml_route(
 
 async fn spec_text(
     State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Response, AppError> {
+    let api = {
+        let store = st.store.lock().unwrap();
+        store.get(&id)?
+    };
+    let Some(api) = api else {
+        return Ok(not_found(&format!("no API with id '{id}'")));
+    };
+    if let Some(d) = view_denial(&st, &headers, &api.id, &api.tenant) {
+        return Ok(forbidden("Not visible", &d, "/apis"));
+    }
     let text = {
         let store = st.store.lock().unwrap();
         store.spec_text(&id)?
@@ -1615,6 +1646,7 @@ async fn export_sig(
 /// The export JSON sealed to the dashboard's own ML-KEM-768 key.
 async fn export_pq(
     State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Response, AppError> {
     let api = {
@@ -1624,6 +1656,9 @@ async fn export_pq(
     let Some(api) = api else {
         return Ok(not_found(&format!("no API with id '{id}'")));
     };
+    if let Some(d) = view_denial(&st, &headers, &api.id, &api.tenant) {
+        return Ok(forbidden("Not visible", &d, "/apis"));
+    }
     let pq = pq_of(&st)?;
     let doc = export_document(&api);
     let bytes = serde_json::to_vec(&doc).unwrap_or_default();
@@ -2199,6 +2234,54 @@ fn gate_import(
     } else {
         None
     }
+}
+
+/// Is this API visible to the caller? Cedar `read` **and** the OpenFGA relation `viewer` on
+/// `api:<id>`. In `would_deny` everything stays readable (the dual-run); while enforcing, a
+/// non-allow is a denial. Reads are not audited — only refusals are, through the 403 page.
+fn view_denial(
+    st: &Arc<AppState>,
+    headers: &HeaderMap,
+    id: &str,
+    tenant: &str,
+) -> Option<dashboard_core::AuthzDecision> {
+    if authz_mode(st) != dashboard_core::AuthzMode::Enforce {
+        return None;
+    }
+    let (actor, principal) = authz_actor(st, headers);
+    let tenant_ref = dashboard_core::authz::TenantRef::active(tenant);
+    let api_ref = dashboard_core::authz::ApiRef {
+        id: id.to_string(),
+        tenant: tenant.to_string(),
+        status: "published".to_string(),
+        base_path: String::new(),
+        upstream: String::new(),
+        routes: 0,
+    };
+    let cedar = dashboard_core::authz::read(&actor, &tenant_ref, &api_ref, tenant);
+    let object = format!("api:{id}");
+    let related = match &principal {
+        Some(email) => {
+            let rels = st.relations.lock().unwrap();
+            rels.check(&format!("user:{email}"), "viewer", &object)
+        }
+        None => false,
+    };
+    if cedar.is_allow() && related {
+        return None;
+    }
+    Some(if cedar.is_allow() {
+        dashboard_core::AuthzDecision {
+            outcome: dashboard_core::AuthzOutcome::Deny,
+            policy_ids: Vec::new(),
+            detail: format!(
+                "no relationship: user:{} is not viewer of {object}",
+                principal.clone().unwrap_or_else(|| "(no sign-in)".to_string())
+            ),
+        }
+    } else {
+        cedar
+    })
 }
 
 /// 403 with the Cedar decision on the page.

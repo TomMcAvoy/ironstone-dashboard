@@ -386,6 +386,27 @@ pub fn rollback(
     )
 }
 
+/// Authorize reading an API (its page, its spec, its export).
+pub fn read(actor: &Actor, tenant: &TenantRef, api: &ApiRef, api_tenant: &str) -> Decision {
+    let entities = json!([
+        admin_user_for(actor, api_tenant),
+        tenant_entity(tenant),
+        api_entity(api),
+    ]);
+    let context = json!({
+        "tenant": api_tenant,
+        "tenantStatus": tenant.status,
+        "mfa": actor.mfa,
+    });
+    evaluate(
+        r#"Ironstone::Action::"read""#,
+        &format!(r#"Ironstone::AdminUser::"{}""#, actor.name),
+        &format!(r#"Ironstone::Api::"{}""#, api.id),
+        entities,
+        context,
+    )
+}
+
 /// Authorize an edit of an API: its policies, its upstream, a preset, a delete, a subscription.
 pub fn edit(actor: &Actor, tenant: &TenantRef, api: &ApiRef, api_tenant: &str) -> Decision {
     let entities = json!([
@@ -736,6 +757,14 @@ mod tests {
         let no_seed = rotate_key(&admin(), &tenant(), false);
         assert_eq!(no_seed.outcome, Outcome::Deny, "{}", no_seed.audit());
         assert!(no_seed.audit().starts_with("authz.decision=deny"), "{}", no_seed.audit());
+    }
+
+    #[test]
+    fn reading_an_api_is_allowed_for_staff_and_denied_to_no_role_at_all() {
+        let ok = read(&Actor::console("viewer", true), &tenant(), &api(), "acme");
+        assert!(ok.is_allow(), "{}", ok.audit());
+        let nobody = read(&Actor::console("", true), &tenant(), &api(), "acme");
+        assert_eq!(nobody.outcome, Outcome::Deny, "{}", nobody.audit());
     }
 
     #[test]
