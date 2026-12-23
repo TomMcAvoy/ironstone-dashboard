@@ -96,6 +96,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/try", get(try_form).post(try_submit))
         .route("/health", get(health))
         .route("/style.css", get(style_css))
+        .route("/app.js", get(app_js))
         .layer(middleware::from_fn(trace_and_log))
         .with_state(state)
 }
@@ -308,11 +309,12 @@ fn page(title: &str, body: MaudHtml) -> String {
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 title { (title) " — Ironstone Dashboard" }
                 link rel="stylesheet" href="/style.css";
+                script src="/app.js" defer {}
             }
             body {
                 header .top {
                     a href="/" .brand { "Ironstone Dashboard" }
-                    nav {
+                    nav aria-label="Primary" {
                         a href="/" { "Overview" }
                         a href="/apis" { "APIs" }
                         a href="/apis/import" { "Import" }
@@ -324,6 +326,18 @@ fn page(title: &str, body: MaudHtml) -> String {
                         a href="/pq" { "PQ" }
                         a href="/authz" { "Authz" }
                         a href="/audit" { "Audit" }
+                        details class="navmenu" {
+                            summary { "Help" }
+                            div class="navmenu-panel" {
+                                p .hint { "Read the summary strip first: green is enabled or healthy, amber is draft or disabled, red is an error. Mono identifiers are meant to be copied." }
+                                a href="/identity" { "Identity overview" }
+                                a href="/identity/clients" { "OIDC clients" }
+                                a href="/identity/saml-sps" { "SAML SPs" }
+                                a href="/identity/saml-idps" { "SAML IdPs" }
+                                a href="/identity/monitoring" { "Identity monitoring" }
+                                a href="/apis/import" { "Import an OpenAPI spec" }
+                            }
+                        }
                     }
                     form class="navsearch" method="get" action="/search" {
                         input type="search" name="q" placeholder="Search APIs and routes";
@@ -449,25 +463,27 @@ async fn import_form() -> Html<String> {
         h1 { "Import an OpenAPI spec" }
         p .lede { "Paste an OpenAPI 3.x document, YAML or JSON. The spec is validated before anything is stored." }
         form method="post" action="/apis/import" {
-            label for="spec" { "OpenAPI 3.x document" }
-            textarea id="spec" name="spec" rows="16" spellcheck="false" placeholder="openapi: 3.0.3\ninfo:\n  title: Pet Store\n  version: '1.0.0'\npaths: ..." {}
+            div class="id-field" data-reveal="" style="--i:0" {
+                label for="spec" { "OpenAPI 3.x document" }
+                textarea id="spec" name="spec" rows="16" spellcheck="false" placeholder="openapi: 3.0.3\ninfo:\n  title: Pet Store\n  version: '1.0.0'\npaths: ..." {}
+            }
             div .grid2 {
-                div {
+                div class="id-field" data-reveal="" style="--i:1" {
                     label for="id" { "API id (optional — derived from the title)" }
                     input id="id" name="id" type="text" placeholder="pet-store";
                 }
-                div {
+                div class="id-field" data-reveal="" style="--i:2" {
                     label for="upstream" { "Upstream (optional — default when the spec has no servers)" }
                     input id="upstream" name="upstream" type="text" placeholder="https://pets.internal";
                 }
             }
             div .grid2 {
-                div {
+                div class="id-field" data-reveal="" style="--i:3" {
                     label for="tenant" { "Tenant (optional — default when blank)" }
                     input id="tenant" name="tenant" type="text" placeholder="default";
                 }
             }
-            button .btn type="submit" { "Validate and save" }
+            button .btn type="submit" data-reveal="" style="--i:4" { "Validate and save" }
         }
         p .hint { "The import refuses a spec that disagrees with itself: an undeclared path parameter, a path parameter that is not required: true, or a duplicate operationId." }
     };
@@ -596,10 +612,10 @@ async fn api_detail(
                 form method="post" action={ "/apis/" (api.id) "/status" } {
                     @if api.status == Status::Published {
                         input type="hidden" name="status" value="draft";
-                        button .btn.ghost type="submit" { "Unpublish" }
+                        button .btn.ghost type="submit" data-reveal="" style="--i:0" { "Unpublish" }
                     } @else {
                         input type="hidden" name="status" value="published";
-                        button .btn type="submit" { "Publish" }
+                        button .btn type="submit" data-reveal="" style="--i:0" { "Publish" }
                     }
                 }
             }
@@ -620,8 +636,8 @@ async fn api_detail(
         div .panel {
             h2 { "Upstream" }
             form class="inline" method="post" action={ "/apis/" (api.id) "/upstream" } {
-                input type="text" name="upstream" value=(api.upstream) placeholder="https://pets.internal";
-                button .btn type="submit" { "Save upstream" }
+                input type="text" name="upstream" value=(api.upstream) placeholder="https://pets.internal" data-reveal="" style="--i:0";
+                button .btn type="submit" data-reveal="" style="--i:1" { "Save upstream" }
             }
             p .hint { "Every route forwards to this host unless the gateway is configured with a per-route backend." }
         }
@@ -652,8 +668,8 @@ async fn api_detail(
                 }
             }
             form class="inline" method="post" action={ "/apis/" (api.id) "/deploy" } {
-                input type="text" name="reason" placeholder="why — at least 8 characters";
-                button .btn type="submit" { "Deploy v" (next_version) " to the gateway" }
+                input type="text" name="reason" placeholder="why — at least 8 characters" data-reveal="" style="--i:0";
+                button .btn type="submit" data-reveal="" style="--i:1" { "Deploy v" (next_version) " to the gateway" }
             }
             p .hint {
                 "Each deployment records a new immutable version with its SHA-256 and the reason given; "
@@ -666,12 +682,12 @@ async fn api_detail(
         div .panel {
             h2 { "Apply a policy preset to every route" }
             form class="inline" method="post" action={ "/apis/" (api.id) "/preset" } {
-                select name="preset" {
+                select name="preset" data-reveal="" style="--i:0" {
                     option value="public" { "Public — no auth, rate limit, CORS, OTel" }
                     option value="internal" { "Internal — auth, rate limit, daily quota, spike arrest, validate, OTel" }
                     option value="cached" { "Cached — auth, rate limit, response cache, OTel" }
                 }
-                button .btn type="submit" { "Apply preset" }
+                button .btn type="submit" data-reveal="" style="--i:1" { "Apply preset" }
             }
             p .hint { "One click overrides the per-route policies for the whole API; each route can still be edited below." }
         }
@@ -700,7 +716,7 @@ async fn api_detail(
                             td colspan="6" {
                                 details {
                                     summary { "Edit policies for " (r.method.as_str()) " " (r.path) }
-                                    form class="policies" method="post" action={ "/apis/" (api.id) "/policies" } {
+                                    form class="policies" method="post" action={ "/apis/" (api.id) "/policies" } data-reveal="" style="--i:0" {
                                         input type="hidden" name="route" value=(r.id);
                                         label {
                                             input type="checkbox" name="auth_required" checked[r.policies.auth_required] { " " } "Require authentication"
@@ -1054,20 +1070,20 @@ async fn try_form(State(st): State<Arc<AppState>>) -> Result<Html<String>, AppEr
         h1 { "Try a route" }
         p .lede { "Type a method and a concrete path. The dashboard matches it against the stored route tables the way the gateway will." }
         form class="inline" method="post" action="/try" {
-            select name="api" {
+            select name="api" data-reveal="" style="--i:0" {
                 @for a in &apis {
                     option value=(a.id) { (a.title) " (" (a.id) ")" }
                 }
             }
-            select name="method" {
+            select name="method" data-reveal="" style="--i:1" {
                 @for m in ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"] {
                     option value=(m) { (m) }
                 }
             }
-            input type="text" name="path" placeholder="/pets/42" value="/pets/42";
-            input type="text" name="key" placeholder="API key (optional)";
-            label { input type="checkbox" name="pq" { " " } "PQ envelope" }
-            button .btn type="submit" { "Match" }
+            input type="text" name="path" placeholder="/pets/42" value="/pets/42" data-reveal="" style="--i:2";
+            input type="text" name="key" placeholder="API key (optional)" data-reveal="" style="--i:3";
+            label data-reveal="" style="--i:4" { input type="checkbox" name="pq" { " " } "PQ envelope" }
+            button .btn type="submit" data-reveal="" style="--i:5" { "Match" }
         }
         @if apis.is_empty() {
             p .empty { "Import an API first." }
@@ -1175,13 +1191,13 @@ async fn consumers_page(State(st): State<Arc<AppState>>) -> Result<Html<String>,
         h1 { "Consumers" }
         p .lede { "Applications that hold a key. A consumer can call an API only when subscribed to it." }
         form class="inline" method="post" action="/consumers" {
-            input type="text" name="name" placeholder="Consumer name (e.g. Reporting Service)" required;
-            input type="text" name="email" placeholder="owner@example.com (optional)";
-            select name="api" {
+            input type="text" name="name" placeholder="Consumer name (e.g. Reporting Service)" required data-reveal="" style="--i:0";
+            input type="text" name="email" placeholder="owner@example.com (optional)" data-reveal="" style="--i:1";
+            select name="api" data-reveal="" style="--i:2" {
                 option value="" { "No subscription yet" }
                 @for a in &apis { option value=(a.id) { (a.title) " (" (a.id) ")" } }
             }
-            button .btn type="submit" { "Create consumer" }
+            button .btn type="submit" data-reveal="" style="--i:3" { "Create consumer" }
         }
         @if consumers.is_empty() {
             p .empty { "No consumers yet." }
@@ -1203,7 +1219,7 @@ async fn consumers_page(State(st): State<Arc<AppState>>) -> Result<Html<String>,
                             td {
                                 @if !c.revoked {
                                     form method="post" action={ "/consumers/" (c.id) "/revoke" } {
-                                        button .btn.ghost type="submit" { "Revoke" }
+                                        button .btn.ghost type="submit" data-reveal="" style="--i:0" { "Revoke" }
                                     }
                                 }
                             }
@@ -1431,20 +1447,22 @@ async fn audit_page(State(st): State<Arc<AppState>>) -> Result<Html<String>, App
         @if events.is_empty() {
             p .empty { "No changes recorded yet." }
         } @else {
-            table {
-                thead { tr { th { "When" } th { "Actor" } th { "Action" } th { "Target" } th { "Detail" } } }
-                tbody {
-                    @for e in &events {
-                        tr {
-                            td .mono { (e.at) }
-                            td { (e.actor) }
-                            td .mono { (e.action) }
-                            td .mono { (e.target) }
-                            td { (e.detail) }
+            (scroll_pane(html! {
+                table {
+                    thead { tr { th { "When" } th { "Actor" } th { "Action" } th { "Target" } th { "Detail" } } }
+                    tbody {
+                        @for e in &events {
+                            tr {
+                                td .mono { (e.at) }
+                                td { (e.actor) }
+                                td .mono { (e.action) }
+                                td .mono { (e.target) }
+                                td { (e.detail) }
+                            }
                         }
                     }
                 }
-            }
+            }))
         }
     };
     Ok(Html(page("Audit", body)))
@@ -1472,8 +1490,8 @@ async fn search_page(
     let body = html! {
         h1 { "Search" }
         form class="inline" method="get" action="/search" {
-            input type="search" name="q" value=(needle) placeholder="pets, getPet, /orders/{id}";
-            button .btn type="submit" { "Search" }
+            input type="search" name="q" value=(needle) placeholder="pets, getPet, /orders/{id}" data-reveal="" style="--i:0";
+            button .btn type="submit" data-reveal="" style="--i:1" { "Search" }
         }
         @if !needle.trim().is_empty() {
             p .meta { (results.len()) " result(s) for " strong { (needle) } }
@@ -1568,7 +1586,7 @@ async fn pq_page(State(st): State<Arc<AppState>>) -> Result<Html<String>, AppErr
             pre .portal { (hex::encode(&ek)) }
         }
         form method="post" action="/pq/rotate" {
-            button .btn.ghost type="submit" { "Rotate the PQ identity" }
+            button .btn.ghost type="submit" data-reveal="" style="--i:0" { "Rotate the PQ identity" }
         }
         p .hint { "Rotating changes the address and invalidates old signatures — do it with intent." }
     };
@@ -1724,6 +1742,239 @@ async fn style_css() -> impl IntoResponse {
     )
 }
 
+async fn app_js() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        APP_JS,
+    )
+}
+
+/// The console's only script: progressive enhancement for reveal, count-up, the link fade-out,
+/// scroll-pane edge fades and the submit label. No dependency, no build step.
+const APP_JS: &str = r#"(function () {
+  'use strict';
+  var reduce = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+
+  // 1. Reveal styles only apply once this script actually ran. With JS off every block is visible.
+  document.documentElement.classList.add('id-js');
+
+  function revealAll() {
+    var els = document.querySelectorAll('[data-reveal]');
+    for (var i = 0; i < els.length; i++) {
+      els[i].classList.add('id-in');
+    }
+  }
+
+  function setupReveal() {
+    var els = document.querySelectorAll('[data-reveal]:not(.id-in)');
+    if (!('IntersectionObserver' in window)) {
+      revealAll();
+      return;
+    }
+    var io = new IntersectionObserver(function (entries) {
+      for (var i = 0; i < entries.length; i++) {
+        if (entries[i].isIntersecting) {
+          entries[i].target.classList.add('id-in');
+          io.unobserve(entries[i].target);
+        }
+      }
+    }, { threshold: 0.12 });
+    for (var i = 0; i < els.length; i++) {
+      io.observe(els[i]);
+    }
+  }
+
+  function setupCountUp() {
+    function countUp(el) {
+      var text = (el.textContent || '').trim();
+      var match = text.match(/^(\d+(?:\.\d+)?)/);
+      if (!match) {
+        return;
+      }
+      var target = parseFloat(match[1]);
+      if (!isFinite(target)) {
+        return;
+      }
+      var decimals = (match[1].split('.')[1] || '').length;
+      var suffix = text.slice(match[1].length);
+      var start = null;
+      function tick(now) {
+        if (start === null) {
+          start = now;
+        }
+        var p = Math.min((now - start) / 700, 1);
+        var eased = 1 - Math.pow(1 - p, 3);
+        el.textContent = (target * eased).toFixed(decimals) + suffix;
+        if (p < 1) {
+          window.requestAnimationFrame(tick);
+        } else {
+          el.textContent = text;
+        }
+      }
+      window.requestAnimationFrame(tick);
+    }
+
+    var els = document.querySelectorAll('[data-count]');
+    if (!('IntersectionObserver' in window)) {
+      return;
+    }
+    var io = new IntersectionObserver(function (entries) {
+      for (var i = 0; i < entries.length; i++) {
+        if (entries[i].isIntersecting) {
+          io.unobserve(entries[i].target);
+          countUp(entries[i].target);
+        }
+      }
+    }, { threshold: 0.4 });
+    for (var i = 0; i < els.length; i++) {
+      io.observe(els[i]);
+    }
+  }
+
+  function setupLinkFade() {
+    var leaving = false;
+    document.addEventListener('click', function (event) {
+      if (leaving || event.defaultPrevented || event.button !== 0) {
+        return;
+      }
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+        return;
+      }
+      var anchor = event.target && event.target.closest ? event.target.closest('a') : null;
+      if (!anchor) {
+        return;
+      }
+      if (anchor.target && anchor.target !== '_self') {
+        return;
+      }
+      if (anchor.hasAttribute('download')) {
+        return;
+      }
+      var href = anchor.getAttribute('href');
+      if (!href || href.charAt(0) === '#') {
+        return;
+      }
+      var url;
+      try {
+        url = new URL(anchor.href, window.location.href);
+      } catch (e) {
+        return;
+      }
+      if (url.origin !== window.location.origin) {
+        return;
+      }
+      if (url.pathname === window.location.pathname && url.search === window.location.search && url.hash) {
+        return;
+      }
+      var main = document.querySelector('main');
+      if (!main) {
+        return;
+      }
+      leaving = true;
+      event.preventDefault();
+      main.classList.add('id-leaving');
+      window.setTimeout(function () {
+        window.location.href = anchor.href;
+      }, 120);
+    });
+  }
+
+  function syncPane(pane) {
+    if (!pane) {
+      return;
+    }
+    var scroller = pane.querySelector('.id-tablewrap, .id-scrollbox, .id-graphscroll');
+    if (!scroller) {
+      return;
+    }
+    var canScrollY = scroller.scrollHeight > scroller.clientHeight + 1;
+    var canScrollX = scroller.scrollWidth > scroller.clientWidth + 1;
+    var moreY = canScrollY && scroller.scrollTop + scroller.clientHeight < scroller.scrollHeight - 1;
+    var moreX = canScrollX && scroller.scrollLeft + scroller.clientWidth < scroller.scrollWidth - 1;
+    pane.classList.toggle('id-more-y', moreY);
+    pane.classList.toggle('id-end-y', !moreY);
+    pane.classList.toggle('id-more-x', moreX);
+    pane.classList.toggle('id-end-x', !moreX);
+    scroller.classList.toggle('id-scrolled', scroller.scrollTop > 1);
+  }
+
+  function setupPanes() {
+    var panes = document.querySelectorAll('.id-pane');
+    function syncAll() {
+      for (var i = 0; i < panes.length; i++) {
+        syncPane(panes[i]);
+      }
+    }
+    for (var i = 0; i < panes.length; i++) {
+      var scroller = panes[i].querySelector('.id-tablewrap, .id-scrollbox, .id-graphscroll');
+      if (scroller) {
+        scroller.addEventListener('scroll', function () {
+          syncPane(this.closest('.id-pane'));
+        }, { passive: true });
+      }
+    }
+    window.addEventListener('resize', syncAll);
+    window.addEventListener('load', syncAll);
+    syncAll();
+  }
+
+  function setupSubmit() {
+    document.addEventListener('submit', function (event) {
+      var form = event.target;
+      if (!form || form.tagName !== 'FORM') {
+        return;
+      }
+      if (form.getAttribute('data-busy') === '1') {
+        return;
+      }
+      form.setAttribute('data-busy', '1');
+      form.classList.add('id-busy');
+      var button = form.querySelector('button[type="submit"], button:not([type])');
+      if (button && !button.classList.contains('id-busy')) {
+        button.classList.add('id-busy');
+        button.setAttribute('data-label', button.textContent);
+        button.textContent = 'Working…';
+      }
+    }, false);
+  }
+
+  if (reduce) {
+    revealAll();
+  } else {
+    setupReveal();
+    setupCountUp();
+    setupLinkFade();
+  }
+  setupPanes();
+  setupSubmit();
+
+  window.addEventListener('pageshow', function (event) {
+    if (event.persisted) {
+      var main = document.querySelector('main');
+      if (main) {
+        main.classList.remove('id-leaving');
+      }
+      var forms = document.querySelectorAll('form[data-busy]');
+      for (var i = 0; i < forms.length; i++) {
+        forms[i].removeAttribute('data-busy');
+        forms[i].classList.remove('id-busy');
+        var btn = forms[i].querySelector('button.id-busy');
+        if (btn) {
+          btn.classList.remove('id-busy');
+          if (btn.hasAttribute('data-label')) {
+            btn.textContent = btn.getAttribute('data-label');
+          }
+        }
+      }
+    }
+  });
+})();
+"#;
+
 const STYLE: &str = r#":root{--ink:#0f1b2d;--muted:#5b6b7f;--line:#d8dee7;--bg:#ffffff;--paper:#f6f8fb;--accent:#0e7c86;--red:#b3261e;--green:#1f7a4d;--amber:#b46a00}
 *{box-sizing:border-box}
 body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:var(--ink);background:var(--bg);line-height:1.5}
@@ -1763,7 +2014,7 @@ details summary{cursor:pointer;font-size:.88rem;color:var(--accent)}
 .policies label{font-size:.88rem}
 .policies .num input{width:4.5rem}
 form label{display:block;font-size:.88rem;margin:.4rem 0 .2rem}
-input[type=text],select,textarea{width:100%;padding:.5rem .6rem;border:1px solid var(--line);border-radius:6px;font-size:.95rem;font-family:inherit}
+input[type=text],input[type=email],input[type=password],input[type=search],input[type=number],select,textarea{width:100%;padding:.5rem .6rem;border:1px solid var(--line);border-radius:6px;font-size:.95rem;font-family:inherit}
 textarea{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.82rem}
 .inline{display:flex;gap:.5rem;align-items:center}
 .inline input[type=text]{flex:1}
@@ -1868,6 +2119,60 @@ a:focus-visible,.btn:focus-visible,.tab:focus-visible,.id-rail-item:focus-visibl
 @media(max-width:1240px){.top{flex-wrap:wrap;row-gap:.4rem}.top nav{order:3;display:flex;flex-wrap:wrap;gap:.1rem .75rem;width:100%}.top nav a{margin-left:0;white-space:nowrap}}
 @media(min-width:1100px){.id-shell{grid-template-columns:12rem minmax(0,1fr);gap:1.5rem}.id-rail{display:block;position:sticky;top:1rem;border-right:1px solid var(--line);padding-right:.5rem}.id-tabs{display:none}}
 @media(max-width:760px){.inline{flex-direction:column;align-items:stretch}.grid2{grid-template-columns:1fr}.row{flex-direction:column}.navsearch{display:none}.id-strip{grid-template-columns:repeat(2,minmax(0,1fr))}.id-strip-3{grid-template-columns:repeat(3,minmax(0,1fr))}.id-graph{grid-template-columns:minmax(0,1fr);column-gap:0;row-gap:.6rem}.id-hop::before,.id-hop::after{display:none}.id-table,.id-table-wide{min-width:40rem}}
+@keyframes id-enter{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+@keyframes id-fade-y{0%,85%{opacity:1}100%{opacity:0}}
+main{animation:id-enter .22s ease-out}
+main.id-leaving{opacity:0;transform:translateY(-4px);transition:opacity .12s ease-in,transform .12s ease-in;pointer-events:none}
+.id-js [data-reveal]{opacity:0;transform:translateY(6px);transition:opacity .24s ease-out,transform .24s ease-out,background-size .18s ease-out,border-color .18s ease-out,color .16s ease-out;transition-delay:calc(var(--i,0)*40ms),calc(var(--i,0)*40ms),0s,0s,0s}
+.id-js [data-reveal].id-in{opacity:1;transform:none;transition-delay:0s}
+.id-js .btn[data-reveal].id-in,.id-js button[data-reveal].id-in{transition:transform .08s ease-out,filter .12s ease-out,opacity .12s ease-out}
+.navmenu{position:relative;display:inline-block;margin-left:1rem}
+.navmenu summary{list-style:none;cursor:pointer;color:var(--accent);font-size:.95rem}
+.navmenu summary::-webkit-details-marker{display:none}
+.navmenu summary::after{content:" ▾";font-size:.75rem}
+.navmenu-panel{position:absolute;top:100%;left:0;z-index:20;min-width:13rem;max-width:18rem;display:flex;flex-direction:column;gap:.15rem;padding:.5rem;background:var(--bg);border:1px solid var(--line);border-radius:8px;box-shadow:0 6px 18px rgba(15,27,45,.12)}
+.navmenu-panel a{margin:0;padding:.3rem .45rem;border-radius:6px;white-space:nowrap}
+.navmenu-panel a:hover{background:var(--paper)}
+.navmenu-panel .hint{margin:.25rem .45rem;white-space:normal}
+form label{transition:color .16s ease-out,transform .16s ease-out}
+form label:focus-within{color:var(--accent);transform:translateY(-1px)}
+form label:has(+input:focus),form label:has(+select:focus),form label:has(+textarea:focus){color:var(--accent);transform:translateY(-1px)}
+form input[type=text],form input[type=email],form input[type=password],form input[type=search],form input[type=number],form select,form textarea{background-image:linear-gradient(var(--accent),var(--accent));background-repeat:no-repeat;background-position:left bottom;background-size:0 2px;transition:background-size .18s ease-out,border-color .18s ease-out}
+form input:focus,form select:focus,form textarea:focus{background-size:100% 2px;border-color:var(--accent)}
+form input:focus-visible,form select:focus-visible,form textarea:focus-visible,form button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+form input:user-invalid,form select:user-invalid,form textarea:user-invalid{border-color:var(--red);background-image:linear-gradient(var(--red),var(--red));background-size:100% 2px}
+.btn,form button{transition:transform .08s ease-out,filter .12s ease-out,opacity .12s ease-out}
+.btn:active,form button:active{transform:translateY(1px)}
+.btn.id-busy,form button.id-busy{opacity:.75;cursor:progress}
+.id-pane{position:relative}
+.id-pane::before,.id-pane::after{content:"";position:absolute;pointer-events:none;opacity:0;transition:opacity .15s ease-out;z-index:3}
+.id-pane::after{left:0;right:0;bottom:0;height:14px;background:linear-gradient(to bottom,rgba(255,255,255,0),var(--bg))}
+.id-pane::before{top:0;bottom:0;right:0;width:14px;background:linear-gradient(to left,var(--bg),rgba(255,255,255,0))}
+.id-pane.id-more-y:not(.id-end-y)::after{opacity:1}
+.id-pane.id-more-x:not(.id-end-x)::before{opacity:1}
+.id-tablewrap{max-height:min(68vh,720px);overflow:auto}
+.id-tablewrap table{border-collapse:separate;border-spacing:0}
+.id-tablewrap thead th{position:sticky;top:0;z-index:2;background:var(--bg);transition:box-shadow .15s ease-out}
+.id-tablewrap.id-scrolled thead th{box-shadow:0 2px 6px rgba(15,27,45,.08)}
+.id-graphscroll{max-height:min(58vh,560px);overflow-y:auto;overflow-x:hidden}
+.id-graphscroll .id-graph-cap{position:sticky;top:0;background:var(--bg);z-index:1}
+.id-scrollbox{max-height:12rem;overflow:auto;border:1px solid var(--line);border-radius:8px;padding:.5rem .6rem;background:var(--paper);font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.82rem;line-height:1.5;overflow-wrap:anywhere}
+.id-sec,.id-pane{scroll-margin-top:4.5rem}
+.id-help{margin:.6rem 0 1rem;font-size:.84rem;color:var(--muted)}
+.id-help summary{cursor:pointer;color:var(--accent);font-size:.82rem}
+.id-help p{margin:.35rem 0}
+@supports (animation-timeline: scroll()){
+.id-tablewrap,.id-graphscroll,.id-scrollbox{scroll-timeline-name:--id-y;scroll-timeline-axis:block}
+.id-pane{timeline-scope:--id-y}
+.id-pane.id-more-y:not(.id-end-y)::after{animation:id-fade-y linear both;animation-timeline:--id-y}
+}
+@media(max-width:1240px){.navmenu{margin-left:0}}
+@media(max-width:760px){.navmenu-panel{position:static;max-width:none;min-width:0;box-shadow:none;border:0;padding:.2rem 0 .2rem .6rem}}
+@media (prefers-reduced-motion: reduce){
+main,main.id-leaving,.id-js [data-reveal],form label,form input,form select,form textarea,.btn,form button,.id-pane::before,.id-pane::after,.id-tablewrap thead th{animation:none!important;transition:none!important}
+.id-js [data-reveal],main.id-leaving{opacity:1!important;transform:none!important}
+.btn:active,form button:active{transform:none!important}
+}
 "#;
 
 // --------------------------------------------------------------- identity ----
@@ -2058,6 +2363,29 @@ fn identity_rail(active: &str, counts: &IdentityCounts) -> MaudHtml {
     }
 }
 
+/// Section-specific help, collapsed by default so it never pushes the working content down.
+fn identity_help(active: &str) -> MaudHtml {
+    let specific = match active {
+        "overview" => "Read the trust graph left to right: identity providers, the bridge routes that connect them, then the SAML SPs and OIDC clients receiving the assertions. The strip below counts enabled against total for each object.",
+        "clients" => "Each row is an OAuth2/OIDC client. The client id under the name is the value to copy into a relying party. Redirect URIs shows how many are registered and the first host; Grant types is what the client may request.",
+        "saml-sps" => "Each row is a SAML service provider that trusts this gateway as its IdP. The entity ID is exactly what the SP publishes in its metadata — copy it from the mono line under the name.",
+        "saml-idps" => "Each row is an external SAML IdP the gateway federates with. The entity ID must match the IdP metadata; the SSO URL is where authentication requests are sent.",
+        "attribute-maps" => "Each map translates claims between protocols. Mappings is the number of attribute pairs; open Bridge routes to see which route uses the map.",
+        "bridge-routes" => "A route takes a source protocol and translates it into a target protocol using an attribute map. Draft routes are not live; disabled routes are live configuration switched off.",
+        "sessions" => "Active sessions are currently bridged and can be correlated by the correlation id. Inactive rows are history — expired is normal and shown neutral, not as an error.",
+        "monitoring" => "IdP health is what the gateway probes; the reconciliation line explains any difference from the registered SAML IdPs. Auth rate and bridge traffic are samples reported by the admin API.",
+        _ => "Counts come from the gateway admin API. Select an identifier to copy it; status is shown as both colour and text.",
+    };
+    html! {
+        details class="id-help" id="help" {
+            summary { "How to read this page" }
+            p { (specific) }
+            p { "Status is never colour alone: green is enabled or healthy, amber is draft, disabled or degraded, red is an error or unhealthy. Select any mono identifier to copy it. Counts on the rail and tabs are the honest totals returned by the admin API." }
+            p { "This console is read-only against the gateway admin API; changes are made in the gateway's own admin surface." }
+        }
+    }
+}
+
 fn identity_page_body(
     title: &str,
     lede: &str,
@@ -2072,6 +2400,7 @@ fn identity_page_body(
                 h1 { (title) }
                 p .lede { (lede) }
                 (identity_tabs(active, counts))
+                (identity_help(active))
                 (content)
             }
         }
@@ -2109,10 +2438,10 @@ fn identity_error_body(
 fn summary_strip(cards: &[(&str, String, &str)]) -> MaudHtml {
     let class = format!("id-strip id-strip-{}", cards.len());
     html! {
-        div class=(class) {
+        div class=(class) data-reveal="" style="--i:0" {
             @for (label, value, sub) in cards {
                 div class="id-card" {
-                    span class="id-card-num" { (value) }
+                    span class="id-card-num" data-count=(value) { (value) }
                     span class="id-card-label" { (label) }
                     @if !sub.is_empty() {
                         span class="id-card-sub" { (sub) }
@@ -2123,8 +2452,22 @@ fn summary_strip(cards: &[(&str, String, &str)]) -> MaudHtml {
     }
 }
 
+/// A capped scroll pane for long tables on pages outside the identity console. No reveal hook:
+/// those pages keep their content, they only gain the pane.
+fn scroll_pane(inner: MaudHtml) -> MaudHtml {
+    html! {
+        div class="id-pane" {
+            div class="tablewrap id-tablewrap" { (inner) }
+        }
+    }
+}
+
 fn table_scroll(inner: MaudHtml) -> MaudHtml {
-    html! { div class="tablewrap" { (inner) } }
+    html! {
+        div class="id-pane" data-reveal="" style="--i:1" {
+            div class="tablewrap id-tablewrap" { (inner) }
+        }
+    }
 }
 
 /// Status is a pill with a leading dot; the colour lives in `id-pill-*` and the text names the state
@@ -2264,7 +2607,7 @@ fn idp_health_reconciliation(seen: usize, registered: Option<usize>) -> String {
 /// gateway probes, which is not the same list as the SAML IdPs registered in the admin API.
 fn idp_health_section(items: &[IdpHealth], registered: Option<usize>) -> MaudHtml {
     html! {
-        h2 class="id-sec" { "IdP health" }
+        h2 class="id-sec" data-reveal="" style="--i:1" { "IdP health" }
         p class="id-sec-cap" { (idp_health_reconciliation(items.len(), registered)) }
         @if items.is_empty() {
             p .empty { "No IdP health entries are reported by the admin API." }
@@ -2320,7 +2663,7 @@ fn trust_graph(
         None => format!("{} health-checked", health.len()),
     };
     html! {
-        div class="id-graph" role="group" aria-label="Federation trust graph" {
+        div class="id-graph" role="group" aria-label="Federation trust graph" data-reveal="" style="--i:0" {
             div class="id-graph-col" {
                 p class="id-graph-cap" { "Identity providers — " (idp_cap) }
                 @if health.is_empty() {
@@ -2471,13 +2814,17 @@ async fn identity_overview(
     ]);
     let content = html! {
         @if !all_empty {
-            (trust_graph(
-                &health.items,
-                &routes.items,
-                &sps.items,
-                &clients.items,
-                counts.saml_idps
-            ))
+            div class="id-pane" {
+                div class="id-graphscroll" {
+                    (trust_graph(
+                        &health.items,
+                        &routes.items,
+                        &sps.items,
+                        &clients.items,
+                        counts.saml_idps
+                    ))
+                }
+            }
         }
         (strip)
         @if all_empty {
@@ -2945,7 +3292,7 @@ async fn identity_monitoring(
             p .empty { "No monitoring data is reported by the admin API." }
         } @else {
             (idp_health_section(&health.items, counts.saml_idps))
-            h2 class="id-sec" { "Auth rate" }
+            h2 class="id-sec" data-reveal="" style="--i:1" { "Auth rate" }
             @if auth.items.is_empty() {
                 p .empty { "No auth-rate samples were returned by the admin API." }
             } @else {
@@ -2972,7 +3319,7 @@ async fn identity_monitoring(
                     }
                 }))
             }
-            h2 class="id-sec" { "Bridge traffic" }
+            h2 class="id-sec" data-reveal="" style="--i:1" { "Bridge traffic" }
             (table_scroll(html! {
                 table class="id-table id-table-slim" {
                     thead {
@@ -3750,26 +4097,28 @@ async fn versions_page(
         @if versions.is_empty() {
             p .empty { "No deployments yet. A version is created every time the API is deployed." }
         } @else {
-            table {
-                thead { tr { th { "Version" } th { "Reason" } th { "Actor" } th { "At" } th { "SHA-256" } th { "Live" } th { "" } } }
-                tbody {
-                    @for v in &versions {
-                        tr {
-                            td .num { "v" (v.version) }
-                            td { (v.reason) }
-                            td .mono { (v.actor) }
-                            td .mono { (v.created_at) }
-                            td .mono { (v.sha256.chars().take(12).collect::<String>()) }
-                            td {
-                                @if live == Some(v.version) {
-                                    span .badge.published { "live" }
+            (scroll_pane(html! {
+                table {
+                    thead { tr { th { "Version" } th { "Reason" } th { "Actor" } th { "At" } th { "SHA-256" } th { "Live" } th { "" } } }
+                    tbody {
+                        @for v in &versions {
+                            tr {
+                                td .num { "v" (v.version) }
+                                td { (v.reason) }
+                                td .mono { (v.actor) }
+                                td .mono { (v.created_at) }
+                                td .mono { (v.sha256.chars().take(12).collect::<String>()) }
+                                td {
+                                    @if live == Some(v.version) {
+                                        span .badge.published { "live" }
+                                    }
                                 }
+                                td { a href={ "/apis/" (api.id) "/versions/" (v.version) } { "inspect" } }
                             }
-                            td { a href={ "/apis/" (api.id) "/versions/" (v.version) } { "inspect" } }
                         }
                     }
                 }
-            }
+            }))
         }
         p .hint { "Every deployment is an immutable version — there is no cap, nothing is overwritten, and the version number never restarts." }
     };
@@ -3835,8 +4184,8 @@ async fn version_page(
             h2 { "Roll back to this version" }
             form class="inline" method="post" action={ "/apis/" (api.id) "/rollback" } {
                 input type="hidden" name="version" value=(this.version);
-                input type="text" name="reason" placeholder="why — at least 8 characters";
-                button .btn type="submit" { "Deploy v" (this.version) " again" }
+                input type="text" name="reason" placeholder="why — at least 8 characters" data-reveal="" style="--i:0";
+                button .btn type="submit" data-reveal="" style="--i:1" { "Deploy v" (this.version) " again" }
             }
             p .hint { "Rolling back records a new version with this version's document. Nothing is rewritten and the history stays linear." }
         }
@@ -3913,37 +4262,39 @@ async fn deployments_page(
                 @if let Some(t) = &tenant_filter {
                     input type="hidden" name="tenant" value=(t);
                 }
-                input type="text" name="reason" placeholder="reason for the whole run — at least 8 characters";
-                button .btn type="submit" { "Deploy all published (" (published) ")" }
+                input type="text" name="reason" placeholder="reason for the whole run — at least 8 characters" data-reveal="" style="--i:0";
+                button .btn type="submit" data-reveal="" style="--i:1" { "Deploy all published (" (published) ")" }
             }
             p .hint { "Runs one deployment per published API, in order, and reports each result. Every API gets its own new version." }
         }
         @if rows.is_empty() {
             p .empty { "No deployments yet. Open an API and deploy it with a reason." }
         } @else {
-            table {
-                thead { tr { th { "When" } th { "Tenant" } th { "API" } th { "Version" } th { "Result" } th { "Reason" } th { "Target" } th { "Detail" } } }
-                tbody {
-                    @for d in &rows {
-                        tr {
-                            td .mono { (d.finished_at) }
-                            td .mono { (d.tenant) }
-                            td { a href={ "/apis/" (d.api_id) } { (d.api_id) } }
-                            td .num { a href={ "/apis/" (d.api_id) "/versions/" (d.version) } { "v" (d.version) } }
-                            td {
-                                @if d.ok {
-                                    span .badge.published { "ok" }
-                                } @else {
-                                    span .badge.draft { "failed" }
+            (scroll_pane(html! {
+                table {
+                    thead { tr { th { "When" } th { "Tenant" } th { "API" } th { "Version" } th { "Result" } th { "Reason" } th { "Target" } th { "Detail" } } }
+                    tbody {
+                        @for d in &rows {
+                            tr {
+                                td .mono { (d.finished_at) }
+                                td .mono { (d.tenant) }
+                                td { a href={ "/apis/" (d.api_id) } { (d.api_id) } }
+                                td .num { a href={ "/apis/" (d.api_id) "/versions/" (d.version) } { "v" (d.version) } }
+                                td {
+                                    @if d.ok {
+                                        span .badge.published { "ok" }
+                                    } @else {
+                                        span .badge.draft { "failed" }
+                                    }
                                 }
+                                td { (d.reason) }
+                                td .mono { (d.target) }
+                                td .mono { (d.detail.chars().take(120).collect::<String>()) }
                             }
-                            td { (d.reason) }
-                            td .mono { (d.target) }
-                            td .mono { (d.detail.chars().take(120).collect::<String>()) }
                         }
                     }
                 }
-            }
+            }))
         }
         p .hint {
             a href="/deployments?limit=0" { "Every deployment ever recorded" }
@@ -4059,7 +4410,7 @@ async fn authz_page(
             }
             form class="inline" method="post" action="/authz/settings" {
                 input type="hidden" name="mode" value=(if mode == dashboard_core::AuthzMode::WouldDeny { "enforce" } else { "would_deny" });
-                button .btn type="submit" {
+                button .btn type="submit" data-reveal="" style="--i:0" {
                     @if mode == dashboard_core::AuthzMode::WouldDeny { "Switch to enforce" } @else { "Switch to would_deny" }
                 }
             }
@@ -4079,16 +4430,16 @@ async fn authz_page(
                 " and MFA " span .mono { (if actor.mfa { "on" } else { "off" }) }
             }
             form class="inline" method="post" action="/authz/settings" {
-                label .num { "roles " input type="text" name="roles" value=(roles_setting); }
-                label .num { "mfa " input type="text" name="mfa" value=(mfa_setting); }
-                button .btn type="submit" { "Save actor" }
+                label .num data-reveal="" style="--i:0" { "roles " input type="text" name="roles" value=(roles_setting); }
+                label .num data-reveal="" style="--i:1" { "mfa " input type="text" name="mfa" value=(mfa_setting); }
+                button .btn type="submit" data-reveal="" style="--i:2" { "Save actor" }
             }
         }
         div .panel {
             h2 { "Session" }
             @if principal.is_some() {
                 form class="inline" method="post" action="/logout" {
-                    button .btn.ghost type="submit" { "Sign out" }
+                    button .btn.ghost type="submit" data-reveal="" style="--i:0" { "Sign out" }
                 }
             } @else {
                 p { a .btn href="/login" { "Sign in" } }
@@ -4123,7 +4474,9 @@ async fn authz_page(
         }
         div .panel {
             h2 { "Policies loaded (" (policies.len()) ")" }
-            p .mono { (policies.join("  ")) }
+            div class="id-pane" {
+                div class="id-scrollbox" { (policies.join("  ")) }
+            }
             p .hint { "Read from the compiled policy set, so this is what the engine actually evaluates — not a document." }
         }
     };
@@ -4168,11 +4521,15 @@ async fn login_form() -> Html<String> {
         h1 { "Sign in" }
         p .lede { "The console principal. A session lasts 12 hours; the cookie is HttpOnly and SameSite=Lax." }
         form method="post" action="/login" {
-            label for="email" { "Email" }
-            input id="email" name="email" type="email" placeholder="admin@localhost";
-            label for="password" { "Password" }
-            input id="password" name="password" type="password";
-            button .btn type="submit" { "Sign in" }
+            div class="id-field" data-reveal="" style="--i:0" {
+                label for="email" { "Email" }
+                input id="email" name="email" type="email" placeholder="admin@localhost" autocomplete="username";
+            }
+            div class="id-field" data-reveal="" style="--i:1" {
+                label for="password" { "Password" }
+                input id="password" name="password" type="password" autocomplete="current-password";
+            }
+            button .btn type="submit" data-reveal="" style="--i:2" { "Sign in" }
         }
         p .hint {
             "Seeded on first run from " span .mono { "IRONSTONE_ADMIN_EMAIL" } " and "
@@ -5952,7 +6309,7 @@ mod http_tests {
         assert_eq!(st, StatusCode::OK, "overview: {page}");
         assert!(page.contains("Corp IdP"), "overview health row: {page}");
         assert!(
-            page.contains("class=\"id-card-num\">1/2</span>"),
+            page.contains("data-count=\"1/2\"") && page.contains(">1/2</span>"),
             "clients enabled/total on the overview: {page}"
         );
         assert!(page.contains("class=\"tabs id-tabs\""), "identity tabs on the overview: {page}");
@@ -5973,7 +6330,10 @@ mod http_tests {
         assert!(page.contains("Pet Portal"), "{page}");
         assert!(page.contains("Legacy Portal"), "{page}");
         assert!(page.contains("pets.example"), "the first redirect host is shown: {page}");
-        assert!(page.contains("class=\"id-card-num\">2</span>"), "clients total: {page}");
+        assert!(
+            page.contains("data-count=\"2\"") && page.contains(">2</span>"),
+            "clients total: {page}"
+        );
         assert!(page.contains("class=\"count\">2</span>"), "tab count: {page}");
         assert!(page.contains("class=\"id-obj-name\">Pet Portal</span>"), "object cell: {page}");
         assert!(page.contains("class=\"id-obj-id\">client-pets</span>"), "id under the name: {page}");
@@ -5982,19 +6342,28 @@ mod http_tests {
         assert_eq!(st, StatusCode::OK, "saml sps: {page}");
         assert!(page.contains("Pets SP"), "{page}");
         assert!(page.contains("https://sp.example/metadata"), "{page}");
-        assert!(page.contains("class=\"id-card-num\">2</span>"), "SP total: {page}");
+        assert!(
+            page.contains("data-count=\"2\"") && page.contains(">2</span>"),
+            "SP total: {page}"
+        );
 
         let (st, _, page) = send(&h.app, get("/identity/saml-idps", &cookie)).await;
         assert_eq!(st, StatusCode::OK, "saml idps: {page}");
         assert!(page.contains("Corp IdP"), "{page}");
         assert!(page.contains("https://idp.example/sso"), "{page}");
-        assert!(page.contains("class=\"id-card-num\">2</span>"), "IdP total: {page}");
+        assert!(
+            page.contains("data-count=\"2\"") && page.contains(">2</span>"),
+            "IdP total: {page}"
+        );
 
         let (st, _, page) = send(&h.app, get("/identity/attribute-maps", &cookie)).await;
         assert_eq!(st, StatusCode::OK, "attribute maps: {page}");
         assert!(page.contains("Pet Claims"), "{page}");
         assert!(page.contains("Map SAML attributes to OIDC claims"), "{page}");
-        assert!(page.contains("class=\"id-card-num\">2</span>"), "mappings total: {page}");
+        assert!(
+            page.contains("data-count=\"2\"") && page.contains(">2</span>"),
+            "mappings total: {page}"
+        );
         assert!(
             page.contains("<th scope=\"col\" class=\"num\">Mappings</th>"),
             "the numeric header sits over its values: {page}"
@@ -6007,14 +6376,20 @@ mod http_tests {
         assert!(page.contains("am-1"), "{page}");
         assert!(page.contains(">SAML<") && page.contains(">OIDC<"), "protocol pills: {page}");
         assert!(page.contains("id-proto-sep"), "protocol pill pair separator: {page}");
-        assert!(page.contains("class=\"id-card-num\">2</span>"), "route total: {page}");
+        assert!(
+            page.contains("data-count=\"2\"") && page.contains(">2</span>"),
+            "route total: {page}"
+        );
 
         let (st, _, page) = send(&h.app, get("/identity/sessions", &cookie)).await;
         assert_eq!(st, StatusCode::OK, "sessions: {page}");
         assert!(page.contains("alice@example.com"), "{page}");
         assert!(page.contains("corr-1234"), "{page}");
         assert!(page.contains("inactive"), "{page}");
-        assert!(page.contains("class=\"id-card-num\">2</span>"), "session total: {page}");
+        assert!(
+            page.contains("data-count=\"2\"") && page.contains(">2</span>"),
+            "session total: {page}"
+        );
 
         let (st, _, page) = send(&h.app, get("/identity/monitoring", &cookie)).await;
         assert_eq!(st, StatusCode::OK, "monitoring: {page}");
@@ -6025,7 +6400,10 @@ mod http_tests {
         assert!(page.contains("1.50"), "last requests/s: {page}");
         assert!(page.contains("99.5"), "last success rate: {page}");
         assert!(page.contains(">SAML<") && page.contains(">OIDC<"), "bridge traffic pills: {page}");
-        assert!(page.contains("class=\"id-card-num\">3</span>"), "bridge total: {page}");
+        assert!(
+            page.contains("data-count=\"3\"") && page.contains(">3</span>"),
+            "bridge total: {page}"
+        );
         assert!(
             page.contains("<th scope=\"col\" class=\"num\">"),
             "numeric headers align with their cells: {page}"
@@ -6213,6 +6591,69 @@ mod http_tests {
         let (st, _, page) = send(&h.app, get("/identity/clients", &cookie)).await;
         assert_eq!(st, StatusCode::OK, "signed-in enforce read: {page}");
         assert!(page.contains("Pet Portal"));
+    }
+
+    #[tokio::test]
+    async fn app_js_is_served_as_javascript_with_the_motion_guards() {
+        let h = harness();
+        let (st, hdrs, body) = send(&h.app, get("/app.js", "")).await;
+        assert_eq!(st, StatusCode::OK);
+        let ct = hdrs
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct.starts_with("text/javascript"), "content-type: {ct}");
+        assert_eq!(
+            hdrs.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert!(body.contains("IntersectionObserver"), "reveal uses IO: {body}");
+        assert!(body.contains("prefers-reduced-motion"), "reduced-motion guard: {body}");
+        assert!(body.contains("threshold: 0.12"), "the reveal threshold: {body}");
+        assert!(body.contains("data-count"), "count-up hook: {body}");
+        assert!(body.contains("id-leaving"), "link fade-out: {body}");
+        assert!(body.contains("id-js"), "reveal gate class: {body}");
+    }
+
+    #[tokio::test]
+    async fn pages_load_app_js_and_identity_pages_carry_reveal_and_count_hooks() {
+        let (_fake, h) = identity_harness(FakeAdminMode::Populated);
+        let cookie = login(&h.app).await;
+        for path in IDENTITY_PATHS {
+            let (st, _, page) = send(&h.app, get(path, &cookie)).await;
+            assert_eq!(st, StatusCode::OK, "{path}: {page}");
+            assert!(
+                page.contains("<script src=\"/app.js\" defer"),
+                "{path} loads the one script: {page}"
+            );
+            assert!(page.contains("data-reveal"), "{path} has reveal hooks: {page}");
+            assert!(page.contains("data-count"), "{path} has count-up hooks: {page}");
+            assert!(
+                page.contains("class=\"id-pane\""),
+                "{path} keeps the scroll panes: {page}"
+            );
+        }
+        let (st, _, page) = send(&h.app, get("/login", "")).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(page.contains("data-reveal"), "login fields reveal: {page}");
+        assert!(page.contains("style=\"--i:0\""), "login stagger index 0: {page}");
+        assert!(page.contains("style=\"--i:1\""), "login stagger index 1: {page}");
+    }
+
+    #[test]
+    fn motion_styles_are_scoped_and_switch_off_under_reduced_motion() {
+        assert!(STYLE.contains("@keyframes id-enter"), "page-enter keyframes");
+        assert!(STYLE.contains("main.id-leaving"), "link fade-out");
+        assert!(STYLE.contains(".id-js [data-reveal]"), "reveal scoped behind id-js");
+        assert!(STYLE.contains(".id-tablewrap{max-height:min(68vh,720px)"), "capped tables");
+        assert!(STYLE.contains("position:sticky"), "sticky table header");
+        assert!(STYLE.contains(".id-graphscroll{max-height"), "capped trust graph");
+        assert!(STYLE.contains(".id-scrollbox{max-height"), "capped policy list");
+        assert!(STYLE.contains("form input:user-invalid"), ":user-invalid rule");
+        assert!(
+            STYLE.contains("@media (prefers-reduced-motion: reduce)"),
+            "reduced-motion guard"
+        );
     }
 
     /// Write the identity pages to `docs/design/snapshots/` with the stylesheet inlined, so a

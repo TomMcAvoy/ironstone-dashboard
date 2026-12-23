@@ -184,3 +184,90 @@ identity section gets a point of view that the rest of the dashboard does not ha
 - Regenerate the design snapshots with
   `cargo test -p dashboard-api --lib write_identity_page_snapshots -- --ignored`
   (writes `docs/design/snapshots/identity-*.html`, stylesheet inlined).
+
+## Iteration 3 (owner feedback, 2026-12-23) — motion, and pages that keep their length
+
+The owner, looking at the live console: *"make sure the UI is human friendly, especially when it
+comes to movement — use fade in and fade out as you navigate through pages, to bring in form
+filling input boxes, much like you did for the corporate website, except this is much more
+technical — use vertical and horizontal scrolling combined with fade in/out to keep the length of
+pages under control."*
+
+So iteration 3 is about **movement and containment**, in the same restrained register as the rest
+of the console: short, small, no bounce, no parallax, and everything switched off under
+`prefers-reduced-motion: reduce`.
+
+The corporate site's reference implementation is
+[`staging-corporate/app/engineering/EngineeringSite.tsx`](../../ironstone-gateway-magic-wan/staging-corporate/app/engineering/EngineeringSite.tsx:935)
+(`Reveal`: `IntersectionObserver`, threshold 0.12, translate + opacity, 700 ms ease-out, delay prop;
+`Stat`: count-up on first intersection, `requestAnimationFrame`, cubic ease-out; both short-circuit
+on `prefers-reduced-motion`). Copy the *pattern*, not the duration: a console wants 180–320 ms and
+6–10 px, not 700 ms and 24 px.
+
+### 1. Page-to-page fade
+- Every page's `<main>` fades and rises in on load: opacity 0 → 1, translateY 6 px → 0, ~220 ms,
+  ease-out, via a CSS `@keyframes` (no JS needed for the enter).
+- A same-origin link click fades the page **out** over ~120 ms before navigating. This needs a tiny
+  progressive-enhancement script (below); without it navigation is instant and the fade-in still
+  plays, so nothing is broken when JS is off.
+
+### 2. One tiny script, no dependency, no build step
+- New `const APP_JS: &str` in `crates/dashboard-api/src/lib.rs`, served at **`GET /app.js`**
+  (`content-type: text/javascript; charset=utf-8`, `Cache-Control: no-store`), included by `page()`
+  as `<script src="/app.js" defer></script>`.
+- It does four things and nothing else:
+  1. adds `document.documentElement.classList.add('id-js')` so reveal styles only apply when the
+     script actually ran (with JS off, every section is visible);
+  2. `IntersectionObserver` reveal: any element with `data-reveal` gets `.id-in` when it intersects
+     (threshold 0.12, once), with a per-element `--i` stagger of 40 ms;
+  3. link fade-out: a click on a same-origin `<a>` (not `target=_blank`, not a modifier click, not
+     `#hash`) adds `.id-leaving` to `main` and navigates after ~120 ms;
+  4. count-up for `data-count`: animates 0 → the number over ~700 ms, once, on first intersection
+     (the number is already in the HTML as text, so the value is correct with JS off).
+- `prefers-reduced-motion: reduce` short-circuits 2, 3 and 4 and the CSS animations are disabled in
+  that media query.
+
+### 3. Form filling brought in
+- Every form on the console (login, import, try, set-status/upstream/policies, deploy, rollback,
+  consumer, subscribe, authz settings, search) gets:
+  - its fields revealed in a small stagger when the form scrolls into view (`data-reveal` +
+    `--i`), and on page load for the login form;
+  - a real focus treatment: the label lifts into the accent, the input's bottom rule grows from
+    0 to 100 % width (transform, not layout), `:focus-visible` keeps a visible ring;
+  - `:user-invalid` styling (the red rule) with the message already in the HTML;
+  - a submit button that depresses 1 px on `:active` and shows a "Working…" label while the
+    request is in flight (the form is a normal POST; the label change is cosmetic and does not
+    block submission).
+- No field is hidden behind an animation: if JS is off or reduced motion is on, they are just there.
+
+### 4. Vertical + horizontal scrolling to keep the page short
+- Tables get their own scroll pane: `.id-tablewrap { max-height: min(68vh, 720px); overflow-y: auto;
+  overflow-x: auto; }` with a **sticky `thead`** (and a subtle shadow under the sticky header once
+  scrolled). A 200-row client list scrolls inside the pane; the page length stays constant.
+- A scroll-edge affordance: a 12 px gradient fade at the bottom of a pane that has more content
+  below, and at the right edge when the table is wider than its pane — removed when the pane is
+  scrolled to its end. CSS-first (the gradient is always there and hidden by a
+  `scroll-timeline` / `animation-timeline: scroll(self block)` where supported, otherwise the
+  script toggles `.id-end` on `scroll`).
+- Long sections (the identity trust graph, the policy list on `/authz`, the audit log, the
+  deployments ledger) sit inside a `max-height` pane rather than pushing the page down; the page
+  itself keeps the summary strip and the rail/tabs in view.
+- The sticky rail keeps the page orientation while the panes scroll; `scroll-margin-top` on pane
+  anchors so a jump does not hide the heading under the header.
+- No page may exceed ~3 viewport heights on the populated fixture at 1440 px, and no page may
+  produce a horizontal document scrollbar at 390 px (measured, as in iteration 2).
+
+### 5. What must not change
+- The four states (populated, empty, refused, error card) still render identically and are still
+  the only content that matters — motion must never delay the rendering of a refusal or an error.
+- `th.num` alignment, the trust graph reading left-to-right, the honest counts, `aria-current`,
+  `scope="col"`, amber contrast ≥ 4.5:1, `scrollWidth == innerWidth` at 390 — all still required.
+- The non-identity pages may gain the same page-enter fade and reveal **only through the shared
+  `page()` shell**; their layout and content do not change.
+- No new crate, no build step, no external asset, no web font. One more route (`/app.js`) is the
+  only addition to the 50 handler inventory — record it in the conformance inventory.
+- Tests: the existing `mod http_tests` must still pass; add checks for `GET /app.js` (200,
+  `text/javascript`, contains the `IntersectionObserver` and the reduced-motion guard) and for the
+  `data-reveal` / `data-count` hooks on the identity pages and on the login form. The static
+  snapshot writer must still produce pages that look right with JS disabled (they have no script
+  running, so the content must be visible — verify one snapshot by eye).
