@@ -49,9 +49,14 @@ when {
     context has ticket && context.ticket != "")
 };
 
-// F5 — nothing that changes state happens without MFA in this session.
+// F5 — nothing that changes state happens without MFA **in this session**.
+//
+// Scoped to `AdminUser`: MFA is a human-session control. An API does not do MFA — a machine
+// caller is an `Ironstone::ApiKey` and is governed by its scope (P3/P4) and its expiry (F3)
+// instead. Applying this forbid to an ApiKey made every API call a session that could never
+// satisfy it.
 @id("forbid-write-without-mfa")
-forbid (principal, action, resource)
+forbid (principal is Ironstone::AdminUser, action, resource)
 when {
   action in [
     Ironstone::Action::"edit",
@@ -196,23 +201,29 @@ when {
   (principal.scopes.contains("admin:read") || principal.scopes.contains("admin:*"))
 };
 
-// P3 — editing an API, its routes, its consumers: admin or editor.
+// P3 — editing an API, its routes, its consumers: admin or editor — or a machine API key
+// holding `admin:*` in its own tenant (no MFA: an API does not do MFA, see F5).
 @id("permit-edit")
 permit (
-  principal is Ironstone::AdminUser,
+  principal,
   action == Ironstone::Action::"edit",
   resource
 )
 when {
   resource has tenant &&
   principal.tenant == resource.tenant &&
-  (principal.roles.contains("admin") || principal.roles.contains("editor"))
+  (
+    (principal is Ironstone::AdminUser &&
+      (principal.roles.contains("admin") || principal.roles.contains("editor"))) ||
+    (principal is Ironstone::ApiKey && principal.scopes.contains("admin:*"))
+  )
 };
 
-// P4 — importing a spec, publishing, and managing identity objects: admin.
+// P4 — importing a spec, publishing, and managing identity objects: a human admin (with MFA,
+// F5), or a machine API key with the `admin:*` scope in its own tenant (F3 for expiry).
 @id("permit-admin-actions")
 permit (
-  principal is Ironstone::AdminUser,
+  principal,
   action in [
     Ironstone::Action::"importSpec",
     Ironstone::Action::"publish",
@@ -223,7 +234,10 @@ permit (
 when {
   resource has tenant &&
   principal.tenant == resource.tenant &&
-  principal.roles.contains("admin")
+  (
+    (principal is Ironstone::AdminUser && principal.roles.contains("admin")) ||
+    (principal is Ironstone::ApiKey && principal.scopes.contains("admin:*"))
+  )
 };
 
 // P5 — the human deploying: admin, with MFA (F5) and a reason (F6).

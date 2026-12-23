@@ -85,20 +85,23 @@ namespace Ironstone {
     context: { tenant: String, tenantStatus: String, mfa: Bool }
   };
 
+  // `edit`, `importSpec`, `publish` and `manageIdentity` accept an `ApiKey` as well as an
+  // `AdminUser`: a machine caller is a credential with a scope, not a person with a session
+  // (F5's MFA rule applies to AdminUser only; an ApiKey is governed by scope and expiry).
   action edit appliesTo {
-    principal: [AdminUser],
+    principal: [AdminUser, ApiKey],
     resource: [Api, Route, Consumer],
     context: { tenant: String, tenantStatus: String, mfa: Bool }
   };
 
   action importSpec appliesTo {
-    principal: [AdminUser],
+    principal: [AdminUser, ApiKey],
     resource: [Tenant],
     context: { tenant: String, tenantStatus: String, mfa: Bool, specSha256: String }
   };
 
   action publish appliesTo {
-    principal: [AdminUser],
+    principal: [AdminUser, ApiKey],
     resource: [Api],
     context: { tenant: String, tenantStatus: String, mfa: Bool }
   };
@@ -154,7 +157,7 @@ namespace Ironstone {
   };
 
   action manageIdentity appliesTo {
-    principal: [AdminUser],
+    principal: [AdminUser, ApiKey],
     resource: [Tenant],
     context: { tenant: String, tenantStatus: String, mfa: Bool, objectKind: String }
   };
