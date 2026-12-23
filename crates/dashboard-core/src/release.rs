@@ -627,4 +627,51 @@ paths:
         assert_eq!(encode_query("a b"), "a%20b");
         assert_eq!(encode_query("acme&tenant_id=other"), "acme%26tenant_id%3Dother");
     }
+
+    /// The target is chosen from the environment and describes itself. One test, so the
+    /// process-wide variables are set and cleared in one place.
+    #[test]
+    fn the_deploy_target_is_chosen_from_the_environment() {
+        // SAFETY: no other test in this crate reads these variables.
+        unsafe {
+            std::env::remove_var("IRONSTONE_GATEWAY_DEPLOY_URL");
+            std::env::remove_var("IRONSTONE_GATEWAY_ADMIN_TOKEN");
+            std::env::set_var("IRONSTONE_DEPLOY_DIR", "/tmp/ironstone-deploy-test");
+        }
+        let file = Target::from_env();
+        assert_eq!(file.describe(), "file /tmp/ironstone-deploy-test");
+
+        unsafe {
+            std::env::set_var("IRONSTONE_GATEWAY_DEPLOY_URL", "http://127.0.0.1:8080/api/admin/provisioning/documents");
+        }
+        let http_no_token = Target::from_env();
+        assert_eq!(http_no_token.describe(), "http http://127.0.0.1:8080/api/admin/provisioning/documents");
+
+        unsafe {
+            std::env::set_var("IRONSTONE_GATEWAY_ADMIN_TOKEN", "tok");
+        }
+        let http = Target::from_env();
+        assert_eq!(http.describe(), "http http://127.0.0.1:8080/api/admin/provisioning/documents");
+        match http {
+            Target::Http { url, token } => {
+                assert_eq!(url, "http://127.0.0.1:8080/api/admin/provisioning/documents");
+                assert_eq!(token.as_deref(), Some("tok"));
+            }
+            other => panic!("expected the HTTP target, got {other:?}"),
+        }
+
+        // An empty URL or a whitespace-only dir falls back to the file target with the default.
+        unsafe {
+            std::env::set_var("IRONSTONE_GATEWAY_DEPLOY_URL", "   ");
+            std::env::remove_var("IRONSTONE_DEPLOY_DIR");
+        }
+        let default_file = Target::from_env();
+        assert_eq!(default_file.describe(), "file data/deploy");
+
+        unsafe {
+            std::env::remove_var("IRONSTONE_GATEWAY_DEPLOY_URL");
+            std::env::remove_var("IRONSTONE_GATEWAY_ADMIN_TOKEN");
+            std::env::remove_var("IRONSTONE_DEPLOY_DIR");
+        }
+    }
 }

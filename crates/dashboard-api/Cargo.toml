@@ -11,3 +11,9 @@ maud = "0.28.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1.55.0", features = ["full"] }
+
+[dev-dependencies]
+# In-process HTTP tests: `tower::ServiceExt::oneshot` drives the axum Router without a socket,
+# and `http-body-util` reads the response body back out. Both are already axum's own dependencies.
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }

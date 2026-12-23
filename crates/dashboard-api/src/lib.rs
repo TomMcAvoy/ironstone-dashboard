@@ -248,6 +248,7 @@ fn now_millis() -> u64 {
 
 // ---------------------------------------------------------------- helpers ----
 
+#[derive(Debug)]
 pub struct AppError(String);
 
 impl From<dashboard_core::Error> for AppError {
@@ -1609,6 +1610,13 @@ async fn export_sig(
     if let Some(decision) = require_session(&st, &principal, "an export", &api.id) {
         return Ok(forbidden("Signed export denied", &decision, &format!("/apis/{}", api.id)));
     }
+    // The relationship half of the model: a signed export is a read of the API, and the signer
+    // must be its viewer (the admin of one tenant is not the admin of another's API). Found by
+    // the HTTP test `another_tenants_reads_are_403_and_unlisted` — this route was the one export
+    // that skipped `view_denial`.
+    if let Some(d) = view_denial(&st, &headers, &api.id, &api.tenant) {
+        return Ok(forbidden("Not visible", &d, "/apis"));
+    }
     let tenant_ref = dashboard_core::authz::TenantRef::active(&api.tenant);
     let decision = dashboard_core::authz::export_signed(&actor, &tenant_ref, &api_ref_of(&api), &api.tenant);
     {
@@ -2472,6 +2480,7 @@ async fn deploy_all(
 
 async fn versions_page(
     State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Response, AppError> {
     let (api, versions, deployed) = {
@@ -2481,6 +2490,10 @@ async fn versions_page(
     let Some(api) = api else {
         return Ok(not_found(&format!("no API with id '{id}'")));
     };
+    // Version documents are the API's content: the same viewer relationship as its page.
+    if let Some(d) = view_denial(&st, &headers, &api.id, &api.tenant) {
+        return Ok(forbidden("Not visible", &d, "/apis"));
+    }
     let live = deployed.as_ref().map(|d| d.version);
     let body = html! {
         p .crumb { a href="/apis" { "APIs" } " / " a href={ "/apis/" (api.id) } { (api.title) } " / versions" }
@@ -2530,6 +2543,7 @@ async fn versions_page(
 
 async fn version_page(
     State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
     AxumPath((id, n)): AxumPath<(String, i64)>,
 ) -> Result<Response, AppError> {
     let (api, this, prev) = {
@@ -2539,6 +2553,9 @@ async fn version_page(
     let Some(api) = api else {
         return Ok(not_found(&format!("no API with id '{id}'")));
     };
+    if let Some(d) = view_denial(&st, &headers, &api.id, &api.tenant) {
+        return Ok(forbidden("Not visible", &d, "/apis"));
+    }
     let Some(this) = this else {
         return Ok(not_found(&format!("no version v{n} of '{id}'")));
     };
@@ -3052,5 +3069,861 @@ mod tests {
     fn escapes_html_in_text() {
         assert_eq!(esc("<script>"), format!("{}script{}", concat!("&","lt;"), concat!("&","gt;")));
         assert_eq!(esc("a & b"), format!("a {} b", concat!("&","amp;")));
+    }
+
+    #[test]
+    fn rfc3339_in_is_in_the_future_and_ends_with_z() {
+        assert!(rfc3339_in(60).ends_with('Z'));
+        assert!(rfc3339_in(0) <= rfc3339_in(60));
+    }
+
+    #[test]
+    fn session_id_reads_the_console_cookie_out_of_a_cookie_header() {
+        let mut h = HeaderMap::new();
+        h.insert(header::COOKIE, HeaderValue::from_static("a=1; iron_dash_session=s_abc; b=2"));
+        assert_eq!(session_id(&h).as_deref(), Some("s_abc"));
+        let mut empty = HeaderMap::new();
+        empty.insert(header::COOKIE, HeaderValue::from_static("iron_dash_session=; x=1"));
+        assert!(session_id(&empty).is_none());
+        assert!(session_id(&HeaderMap::new()).is_none());
+    }
+
+    #[test]
+    fn api_ref_of_carries_the_attributes_cedar_reads() {
+        let api = dashboard_core::Api {
+            id: "pets".into(),
+            title: "Pets".into(),
+            version: "1.0.0".into(),
+            description: None,
+            openapi_version: "3.0.0".into(),
+            base_path: "/pets".into(),
+            upstream: "http://up".into(),
+            tenant: "default".into(),
+            status: Status::Published,
+            spec_sha256: "x".into(),
+            routes: Vec::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let r = api_ref_of(&api);
+        assert_eq!(r.id, "pets");
+        assert_eq!(r.status, "published");
+        assert_eq!(r.routes, 0);
+    }
+}
+
+/// In-process HTTP tests: the whole axum router driven through `tower::ServiceExt::oneshot` on an
+/// in-memory SQLite store and a throwaway deploy directory. Every route is called at least once;
+/// the authorization gates are called without a session in `enforce` mode and expected to refuse.
+#[cfg(test)]
+mod http_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Method, Request};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    struct Harness {
+        app: Router,
+        state: Arc<AppState>,
+        dir: PathBuf,
+    }
+
+    fn temp_dir() -> PathBuf {
+        let n = SPAN_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!("dash-http-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("temp dir");
+        d
+    }
+
+    fn harness() -> Harness {
+        let dir = temp_dir();
+        let store = Store::open_in_memory().expect("in-memory store");
+        let relations = Relations::load(store.conn()).expect("relations");
+        let state = Arc::new(AppState {
+            store: Mutex::new(store),
+            target: Target::File { dir: dir.clone() },
+            relations: Mutex::new(relations),
+        });
+        seed_authz(&state);
+        seed_authz(&state); // idempotent: second call must not add a second admin
+        let app = router(state.clone());
+        Harness { app, state, dir }
+    }
+
+    async fn send(app: &Router, req: Request<Body>) -> (StatusCode, HeaderMap, String) {
+        let resp = app.clone().oneshot(req).await.expect("router call");
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+        (status, headers, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn get(path: &str, cookie: &str) -> Request<Body> {
+        let mut b = Request::builder().method(Method::GET).uri(path);
+        if !cookie.is_empty() {
+            b = b.header("cookie", cookie);
+        }
+        b.body(Body::empty()).expect("request")
+    }
+
+    fn post(path: &str, body: String, cookie: &str) -> Request<Body> {
+        let mut b = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header("content-type", "application/x-www-form-urlencoded");
+        if !cookie.is_empty() {
+            b = b.header("cookie", cookie);
+        }
+        b.body(Body::from(body)).expect("request")
+    }
+
+    fn pct(s: &str) -> String {
+        let mut out = String::new();
+        for b in s.bytes() {
+            match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    out.push(b as char)
+                }
+                _ => out.push_str(&format!("%{b:02X}")),
+            }
+        }
+        out
+    }
+
+    fn form(pairs: &[(&str, &str)]) -> String {
+        pairs
+            .iter()
+            .map(|(k, v)| format!("{}={}", pct(k), pct(v)))
+            .collect::<Vec<_>>()
+            .join("&")
+    }
+
+    async fn login_as(app: &Router, email: &str, password: &str) -> String {
+        let (st, hdrs, _) = send(
+            app,
+            post("/login", form(&[("email", email), ("password", password)]), ""),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SEE_OTHER, "login must redirect");
+        let set = hdrs
+            .get("set-cookie")
+            .expect("set-cookie on login")
+            .to_str()
+            .expect("ascii cookie")
+            .to_string();
+        assert!(set.starts_with("iron_dash_session="), "unexpected cookie: {set}");
+        set.split(';').next().unwrap().to_string()
+    }
+
+    async fn login(app: &Router) -> String {
+        login_as(app, "admin@localhost", "ironstone").await
+    }
+
+    fn petstore() -> String {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/petstore.yaml");
+        std::fs::read_to_string(path).expect("examples/petstore.yaml")
+    }
+
+    fn route_id(st: &Arc<AppState>, api: &str) -> String {
+        let store = st.store.lock().unwrap();
+        store.get(api).unwrap().unwrap().routes[0].id.clone()
+    }
+
+    async fn import_pets(app: &Router, cookie: &str) {
+        let (st, _, _) = send(
+            app,
+            post(
+                "/apis/import",
+                form(&[("spec", &petstore()), ("id", "pets")]),
+                cookie,
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SEE_OTHER, "import redirects");
+    }
+
+    #[tokio::test]
+    async fn health_static_home_style_and_not_found() {
+        let h = harness();
+        let (st, hdrs, body) = send(&h.app, get("/health", "")).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(body.contains("\"status\":\"ok\""), "health body: {body}");
+        assert!(hdrs.contains_key("traceparent"), "traceparent must come back");
+
+        // A caller-supplied traceparent is accepted and echoed back.
+        let req = Request::builder()
+            .uri("/health")
+            .header("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+            .body(Body::empty())
+            .unwrap();
+        let (st, hdrs, _) = send(&h.app, req).await;
+        assert_eq!(st, StatusCode::OK);
+        let out = hdrs.get("traceparent").unwrap().to_str().unwrap().to_string();
+        // The same trace id, the caller's parent as this request's parent, a fresh span id.
+        assert!(out.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-"), "traceparent out: {out}");
+        assert!(out.ends_with("-01"), "sampled flag preserved: {out}");
+
+        let (st, _, css) = send(&h.app, get("/style.css", "")).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(css.contains("body"), "stylesheet should be css");
+
+        let (st, _, html) = send(&h.app, get("/", "")).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(html.contains("Ironstone"), "home page title");
+
+        let (st, _, _page) = send(&h.app, get("/nope/nowhere", "")).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "axum's own 404 for an unregistered path");
+
+        let (st, _, _) = send(&h.app, get("/apis/missing", "")).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn login_wrong_password_and_logout() {
+        let h = harness();
+        let (st, _, page) = send(&h.app, get("/login", "")).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(page.contains("Sign in"));
+
+        let (st, _, page) = send(&h.app, post("/login", form(&[("email", "admin@localhost"), ("password", "nope")]), "")).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        assert!(page.contains("Wrong email or password"));
+
+        let (st, _, _) = send(&h.app, post("/login", form(&[("email", "nobody@localhost"), ("password", "x")]), "")).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "unknown user refuses too");
+
+        let cookie = login(&h.app).await;
+        let (st, _, page) = send(&h.app, get("/authz", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(page.contains("Signed in as"));
+
+        let (st, _, _) = send(&h.app, post("/logout", String::new(), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        let (st, _, page) = send(&h.app, get("/authz", "")).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(page.contains("Not signed in"));
+    }
+
+    #[tokio::test]
+    async fn import_lists_and_the_api_page() {
+        let h = harness();
+        let cookie = login(&h.app).await;
+
+        let (st, _, form_page) = send(&h.app, get("/apis/import", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(form_page.contains("Import"));
+
+        // A spec that disagrees with itself is refused with the reason, not guessed at.
+        let bad = "openapi: 3.0.0\ninfo:\n  title: Bad\n  version: 1\npaths:\n  /x:\n    get:\n      operationId: dup\n  /y:\n    get:\n      operationId: dup\n";
+        let (st, _, page) = send(&h.app, post("/apis/import", form(&[("spec", bad), ("id", "bad")]), &cookie)).await;
+        assert!(st.is_client_error(), "invalid import refused, got {st}: {page}");
+        assert!(page.to_lowercase().contains("duplicate") || page.contains("dup"), "the reason names the duplicate: {page}");
+        let (_, _, list) = send(&h.app, get("/apis", &cookie)).await;
+        assert!(!list.contains(">bad<"), "a refused import creates nothing");
+
+        // Swagger 2.0 is refused by name.
+        let swagger = "swagger: \"2.0\"\ninfo:\n  title: Old\n  version: 1\npaths: {}\n";
+        let (st, _, page) = send(&h.app, post("/apis/import", form(&[("spec", swagger), ("id", "old")]), &cookie)).await;
+        assert!(st.is_client_error(), "swagger refused, got {st}");
+        assert!(page.contains("Swagger") || page.contains("2.0"), "swagger refused by name: {page}");
+
+        import_pets(&h.app, &cookie).await;
+        // Re-importing the same id replaces the routes rather than duplicating the API.
+        import_pets(&h.app, &cookie).await;
+
+        let (st, _, list) = send(&h.app, get("/apis", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(list.contains("pets"));
+
+        let (st, _, detail) = send(&h.app, get("/apis/pets", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(detail.contains("pets"));
+        assert!(detail.contains("policies") || detail.contains("Policies"));
+    }
+
+    #[tokio::test]
+    async fn status_upstream_policies_preset_and_clone() {
+        let h = harness();
+        let cookie = login(&h.app).await;
+        import_pets(&h.app, &cookie).await;
+        let rid = route_id(&h.state, "pets");
+
+        let (st, _, _) = send(&h.app, post("/apis/pets/status", form(&[("status", "published")]), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        let (st, _, _) = send(&h.app, post("/apis/pets/status", form(&[("status", "draft")]), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        let (st, _, _) = send(&h.app, post("/apis/pets/status", form(&[("status", "bogus")]), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER, "unknown status falls back to draft");
+
+        let (st, _, _) = send(&h.app, post("/apis/pets/upstream", form(&[("upstream", "http://127.0.0.1:9001")]), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        let (st, _, _) = send(&h.app, post("/apis/pets/upstream", form(&[("upstream", "  ")]), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER, "empty upstream is still a redirect");
+
+        // Every switch on, then every switch off, for the same route.
+        let (st, _, _) = send(
+            &h.app,
+            post(
+                "/apis/pets/policies",
+                form(&[
+                    ("route", &rid),
+                    ("auth_required", "on"),
+                    ("cache", "on"),
+                    ("otel", "on"),
+                    ("cors", "on"),
+                    ("rate_enabled", "on"),
+                    ("rate_requests", "30"),
+                    ("rate_window", "60"),
+                    ("quota_enabled", "on"),
+                    ("quota_requests", "1000"),
+                    ("quota_period", "3600"),
+                    ("spike_arrest", "on"),
+                    ("validate_request", "on"),
+                    ("mock_enabled", "on"),
+                    ("mock_status", "201"),
+                    ("mock_body", "{\"ok\":true}"),
+                    ("pq_required", "on"),
+                ]),
+                &cookie,
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        let (st, _, _) = send(&h.app, post("/apis/pets/policies", form(&[("route", &rid)]), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+
+        // Mock enabled but no status/body: the defaults must apply.
+        let (st, _, _) = send(&h.app, post("/apis/pets/policies", form(&[("route", &rid), ("mock_enabled", "on"), ("rate_enabled", "on"), ("quota_enabled", "on")]), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+
+        for preset in ["public", "internal", "cached"] {
+            let (st, _, _) = send(&h.app, post("/apis/pets/preset", form(&[("preset", preset)]), &cookie)).await;
+            assert_eq!(st, StatusCode::SEE_OTHER, "preset {preset}");
+        }
+        let (st, _, page) = send(&h.app, post("/apis/pets/preset", form(&[("preset", "nonsense")]), &cookie)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert!(page.contains("unknown preset"));
+
+        let (st, _, _) = send(&h.app, post("/apis/pets/clone", String::new(), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        let (_, _, list) = send(&h.app, get("/apis", &cookie)).await;
+        assert!(list.contains("pets-copy") || list.contains("copy"), "clone should appear in the list: {list}");
+
+        // The clone can be deleted; the original stays.
+        let cloned = {
+            let store = h.state.store.lock().unwrap();
+            store.list().unwrap().into_iter().map(|a| a.id).find(|id| id != "pets")
+        };
+        let cloned = cloned.expect("a cloned API id");
+        let (st, _, _) = send(&h.app, post(&format!("/apis/{cloned}/delete"), String::new(), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        let (st, _, _) = send(&h.app, get("/apis/pets", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn consumers_subscribe_and_revoke() {
+        let h = harness();
+        let cookie = login(&h.app).await;
+        import_pets(&h.app, &cookie).await;
+
+        let (st, _, page) = send(&h.app, get("/consumers", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(page.contains("Consumers"));
+
+        let (st, _, _) = send(&h.app, post("/consumers", form(&[("name", "Acme"), ("email", "ops@acme.test"), ("api", "pets")]), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+
+        let consumers = { h.state.store.lock().unwrap().list_consumers().unwrap() };
+        assert_eq!(consumers.len(), 1, "one consumer created");
+        let cid = consumers[0].id.clone();
+
+        let (st, _, _) = send(&h.app, post("/apis/pets/subscribers", form(&[("consumer", &cid), ("action", "unsubscribe")]), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        let (st, _, _) = send(&h.app, post("/apis/pets/subscribers", form(&[("consumer", &cid), ("action", "subscribe")]), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+
+        let (st, _, _) = send(&h.app, post(&format!("/consumers/{cid}/revoke"), String::new(), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+    }
+
+    #[tokio::test]
+    async fn playground_renders_and_simulates() {
+        let h = harness();
+        let cookie = login(&h.app).await;
+        import_pets(&h.app, &cookie).await;
+
+        let (st, _, page) = send(&h.app, get("/try", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(page.contains("Try a route"));
+
+        let (st, _, page) = send(&h.app, post("/try", form(&[("api", "pets"), ("method", "GET"), ("path", "/pets")]), &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(page.contains("pets"), "the playground answers about the API it was given");
+
+        // A path the route table does not know: the simulation must say so, not invent a 200.
+        let (st, _, page) = send(&h.app, post("/try", form(&[("api", "pets"), ("method", "GET"), ("path", "/not-a-route")]), &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(page.contains("404") || page.contains("not"), "unknown path answered");
+
+        let (st, _, _) = send(&h.app, post("/try", form(&[("api", "nope"), ("method", "GET"), ("path", "/")]), &cookie)).await;
+        assert_ne!(st, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn portal_search_analytics_and_audit_pages() {
+        let h = harness();
+        let cookie = login(&h.app).await;
+        import_pets(&h.app, &cookie).await;
+
+        let (st, _, page) = send(&h.app, get("/portal/pets", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(page.contains("pets"));
+
+        let (st, hdrs, md) = send(&h.app, get("/portal/pets/reference.md", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(hdrs.get("content-type").unwrap().to_str().unwrap().contains("markdown"));
+        assert!(md.contains("pets"));
+
+        let (st, _, _page) = send(&h.app, get("/search", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _, page) = send(&h.app, get("/search?q=pet", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(page.contains("pets"));
+
+        let (st, _, page) = send(&h.app, get("/analytics", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(page.contains("Analytics"));
+
+        let (st, _, page) = send(&h.app, get("/audit", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(page.contains("Audit"));
+    }
+
+    #[tokio::test]
+    async fn exports_json_yaml_sig_pq_and_spec() {
+        let h = harness();
+        let cookie = login(&h.app).await;
+        import_pets(&h.app, &cookie).await;
+
+        let (st, hdrs, json) = send(&h.app, get("/apis/pets/export.json", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(hdrs.get("content-type").unwrap().to_str().unwrap().contains("json"));
+        let doc: serde_json::Value = serde_json::from_str(&json).expect("export.json parses");
+        assert!(doc.get("api").is_some() || doc.get("routes").is_some(), "export document shape: {json}");
+
+        let (st, hdrs, yaml) = send(&h.app, get("/apis/pets/export.yaml", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(hdrs.get("content-type").unwrap().to_str().unwrap().contains("yaml"));
+        assert!(yaml.contains("routes") || yaml.contains("pets"));
+
+        let (st, _, spec) = send(&h.app, get("/apis/pets/spec", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(spec.contains("openapi"));
+
+        let (st, hdrs, sig) = send(&h.app, get("/apis/pets/export.sig", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(hdrs.contains_key("x-pq-address"), "signed export carries the PQ address");
+        assert!(!sig.is_empty());
+
+        let (st, _, pq) = send(&h.app, get("/apis/pets/export.pq", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(!pq.is_empty(), "sealed export has a body");
+
+        // A missing API is 404 on every export, not a panic.
+        for path in ["/apis/nope/export.json", "/apis/nope/export.yaml", "/apis/nope/spec", "/apis/nope/export.sig", "/apis/nope/export.pq"] {
+            let (st, _, _) = send(&h.app, get(path, &cookie)).await;
+            assert_eq!(st, StatusCode::NOT_FOUND, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn deploy_rollback_versions_ledger_and_deploy_all() {
+        let h = harness();
+        let cookie = login(&h.app).await;
+        import_pets(&h.app, &cookie).await;
+        let (st, _, _) = send(&h.app, post("/apis/pets/status", form(&[("status", "published")]), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+
+        // The reason is required and has a minimum length.
+        let (st, _, page) = send(&h.app, post("/apis/pets/deploy", form(&[("reason", "")]), &cookie)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert!(page.contains("reason"));
+        let (st, _, page) = send(&h.app, post("/apis/pets/deploy", form(&[("reason", "wip")]), &cookie)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert!(page.contains("short"));
+
+        let (st, _, _) = send(&h.app, post("/apis/pets/deploy", form(&[("reason", "first deployment with a real reason")]), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        let v1 = h.dir.join("default/pets/v1.json");
+        assert!(v1.exists(), "v1 written under <tenant>/<api_id>/");
+
+        let (st, _, page) = send(&h.app, get("/apis/pets/versions", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(page.contains("v1"));
+
+        let (st, _, page) = send(&h.app, get("/apis/pets/versions/1", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(page.contains("SHA-256") || page.contains("sha256"));
+        let (st, _, _) = send(&h.app, get("/apis/pets/versions/999", &cookie)).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        // Rollback records a new version and keeps v1 in place.
+        let (st, _, _) = send(&h.app, post("/apis/pets/rollback", form(&[("version", "1"), ("reason", "roll back to v1 after review")]), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        assert!(h.dir.join("default/pets/v2.json").exists());
+        assert!(v1.exists());
+        let (st, _, _) = send(&h.app, post("/apis/pets/rollback", form(&[("version", "1"), ("reason", "")]), &cookie)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "rollback needs a reason too");
+
+        let (st, _, page) = send(&h.app, get("/deployments", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(page.contains("pets"));
+        let (st, _, _) = send(&h.app, get("/deployments?limit=0&api=pets&tenant=default", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _, _) = send(&h.app, get("/deployments?limit=5&api=nope", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, _, page) = send(&h.app, post("/deploy-all", form(&[("reason", "batch deploy for the default tenant"), ("tenant", "default")]), &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(page.contains("pets"));
+        // A tenant with nothing published reports that, rather than failing.
+        let (st, _, page) = send(&h.app, post("/deploy-all", form(&[("reason", "batch deploy for acme only"), ("tenant", "acme")]), &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(page.contains("No published"));
+        let (st, _, page) = send(&h.app, post("/deploy-all", form(&[("reason", "")]), &cookie)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert!(page.contains("reason"));
+    }
+
+    #[tokio::test]
+    async fn pq_page_and_rotation() {
+        let h = harness();
+        let cookie = login(&h.app).await;
+
+        let (st, _, page) = send(&h.app, get("/pq", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(page.contains("Post-quantum"));
+        assert!(page.contains("irst1"), "the PQ address is shown");
+
+        let before = pq_of(&h.state).unwrap().address().unwrap();
+        let (st, _, _) = send(&h.app, post("/pq/rotate", String::new(), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        let after = pq_of(&h.state).unwrap().address().unwrap();
+        assert_ne!(before, after, "rotation changes the identity");
+    }
+
+    #[tokio::test]
+    async fn enforce_refuses_every_gated_mutation_without_a_session() {
+        let h = harness();
+        let cookie = login(&h.app).await;
+        import_pets(&h.app, &cookie).await;
+        let rid = route_id(&h.state, "pets");
+        let (st, _, _) = send(&h.app, post("/apis/pets/status", form(&[("status", "published")]), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        let cid = {
+            let (st, _, _) = send(&h.app, post("/consumers", form(&[("name", "Acme"), ("api", "pets")]), &cookie)).await;
+            assert_eq!(st, StatusCode::SEE_OTHER);
+            h.state.store.lock().unwrap().list_consumers().unwrap()[0].id.clone()
+        };
+        let (st, _, _) = send(&h.app, post("/apis/pets/deploy", form(&[("reason", "seed v1 so rollback has a target")]), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+
+        let (st, _, _) = send(&h.app, post("/authz/settings", form(&[("mode", "enforce")]), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+
+        // Every mutation, without a cookie, in enforce mode: 403 and the word "session".
+        let mutations: Vec<(&str, String)> = vec![
+            ("/apis/pets/status", form(&[("status", "draft")])),
+            ("/apis/pets/upstream", form(&[("upstream", "http://127.0.0.1:9001")])),
+            ("/apis/pets/policies", form(&[("route", &rid), ("cache", "on")])),
+            ("/apis/pets/preset", form(&[("preset", "public")])),
+            ("/apis/pets/clone", String::new()),
+            ("/apis/pets/subscribers", form(&[("consumer", &cid), ("action", "subscribe")])),
+            ("/apis/pets/delete", String::new()),
+            ("/consumers", form(&[("name", "Sneaky")])),
+        ];
+        for (path, body) in &mutations {
+            let (st, _, page) = send(&h.app, post(path, body.clone(), "")).await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "anonymous {path} must be refused: {page}");
+            assert!(page.to_lowercase().contains("session"), "refusal names the reason on {path}");
+        }
+        let revoke = format!("/consumers/{cid}/revoke");
+        let (st, _, page) = send(&h.app, post(&revoke, String::new(), "")).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert!(page.to_lowercase().contains("session"));
+
+        for (path, body) in [
+            ("/apis/pets/deploy", form(&[("reason", "anonymous deploy in enforce mode")])),
+            ("/apis/pets/rollback", form(&[("version", "1"), ("reason", "anonymous rollback in enforce mode")])),
+            ("/pq/rotate", String::new()),
+        ] {
+            let (st, _, page) = send(&h.app, post(path, body, "")).await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "anonymous {path}");
+            assert!(page.to_lowercase().contains("session"), "on {path}: {page}");
+        }
+        // deploy-all answers with a per-API ledger, so a refusal is a failed row, not a 403.
+        let (st, _, page) = send(&h.app, post("/deploy-all", form(&[("reason", "anonymous batch deploy in enforce mode"), ("tenant", "default")]), "")).await;
+        assert_eq!(st, StatusCode::OK, "deploy-all reports per API");
+        assert!(page.contains("failed"), "the row says failed: {page}");
+        assert!(page.to_lowercase().contains("session"), "and why: {page}");
+        assert!(!h.dir.join("default/pets/v2.json").exists(), "no version written by a refused batch");
+
+        // Reads are gated too while enforcing: without a session the Cedar allow cannot be paired
+        // with a relationship (the fallback actor has no principal), so the read is refused.
+        let (st, _, page) = send(&h.app, get("/apis/pets/export.sig", "")).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert!(page.to_lowercase().contains("session"));
+        let (st, _, _) = send(&h.app, get("/apis/pets/export.json", "")).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "a cross-tenant-shaped read needs a principal under enforce");
+        let (st, _, _) = send(&h.app, get("/apis/pets/export.json", &cookie)).await;
+        assert_eq!(st, StatusCode::OK, "the signed-in viewer reads its own API");
+
+        // With the session back, the same deploy goes through and creates v2.
+        let (st, _, _) = send(&h.app, post("/apis/pets/deploy", form(&[("reason", "signed in, MFA on, reason given")]), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        assert!(h.dir.join("default/pets/v2.json").exists());
+    }
+
+    #[tokio::test]
+    async fn cedar_mfa_forbid_is_recorded_in_would_deny_mode() {
+        let h = harness();
+        let cookie = login(&h.app).await;
+        import_pets(&h.app, &cookie).await;
+        let (st, _, _) = send(&h.app, post("/apis/pets/status", form(&[("status", "published")]), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+
+        // Fallback actor with MFA off: Cedar forbids the write; would_deny records it and lets it past.
+        let (st, _, _) = send(&h.app, post("/authz/settings", form(&[("mode", "would_deny")]), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        let (st, _, _) = send(&h.app, post("/authz/settings", form(&[("mfa", "false")]), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        let (st, _, _) = send(&h.app, post("/apis/pets/deploy", form(&[("reason", "fallback actor with mfa off must be denied by Cedar")]), "")).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        let (_, _, audit) = send(&h.app, get("/audit", &cookie)).await;
+        assert!(audit.contains("forbid-write-without-mfa"), "the Cedar deny is in the audit page");
+
+        // Roles switch: a viewer cannot publish.
+        let (st, _, _) = send(&h.app, post("/authz/settings", form(&[("mfa", "true"), ("roles", "viewer")]), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        let (st, _, _) = send(&h.app, post("/apis/pets/deploy", form(&[("reason", "a viewer must not be allowed to deploy")]), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER, "would_deny still lets it through");
+        let (_, _, audit) = send(&h.app, get("/audit", &cookie)).await;
+        assert!(audit.contains("deny") || audit.contains("forbid"), "the viewer deny was recorded");
+        let _ = send(&h.app, post("/authz/settings", form(&[("roles", "admin")]), &cookie)).await;
+    }
+
+    #[tokio::test]
+    async fn another_tenants_reads_are_403_and_unlisted() {
+        let h = harness();
+        let cookie = login(&h.app).await;
+        import_pets(&h.app, &cookie).await;
+        // A second API in a second tenant: the admin of `default` is not its admin.
+        let (st, _, _) = send(
+            &h.app,
+            post(
+                "/apis/import",
+                form(&[("spec", &petstore()), ("id", "pets-acme"), ("tenant", "acme")]),
+                &cookie,
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+
+        // In would_deny the cross-tenant read is recorded and allowed, and the list is unfiltered.
+        let (st, _, _) = send(&h.app, get("/apis/pets-acme", &cookie)).await;
+        assert_eq!(st, StatusCode::OK, "would_deny dual-run lets the read through");
+        let (_, _, list) = send(&h.app, get("/apis", &cookie)).await;
+        assert!(list.contains("pets"), "own API listed");
+        assert!(list.contains("pets-acme"), "would_deny does not filter the list");
+
+        // Under enforce the list is filtered by tenant and the page itself is 403.
+        let (st, _, _) = send(&h.app, post("/authz/settings", form(&[("mode", "enforce")]), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        let (_, _, list) = send(&h.app, get("/apis", &cookie)).await;
+        assert!(list.contains("pets"), "own API still listed under enforce");
+        assert!(!list.contains("pets-acme"), "the other tenant's API is hidden under enforce");
+        for path in ["/apis/pets-acme", "/apis/pets-acme/export.json", "/apis/pets-acme/export.yaml", "/apis/pets-acme/spec", "/apis/pets-acme/export.sig", "/apis/pets-acme/export.pq"] {
+            let (st, _, page) = send(&h.app, get(path, &cookie)).await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{path} for another tenant: {page}");
+            assert!(page.contains("Not visible") || page.to_lowercase().contains("relationship"), "{path}: {page}");
+        }
+        let (st, _, _) = send(&h.app, post("/apis/pets-acme/status", form(&[("status", "published")]), &cookie)).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, _, _) = send(&h.app, post("/apis/pets-acme/deploy", form(&[("reason", "admin of default must not deploy acme")]), &cookie)).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "cross-tenant deploy under enforce");
+        assert!(!h.dir.join("default/pets-acme").exists(), "nothing written for a refused deploy");
+        let (st, _, page) = send(&h.app, get("/apis/pets-acme/versions", &cookie)).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "another tenant's versions page: {page}");
+    }
+
+    #[tokio::test]
+    async fn missing_ids_answer_404_on_every_route() {
+        let h = harness();
+        let cookie = login(&h.app).await;
+        for path in [
+            "/apis/nope",
+            "/apis/nope/export.json",
+            "/apis/nope/export.yaml",
+            "/apis/nope/spec",
+            "/apis/nope/export.sig",
+            "/apis/nope/export.pq",
+            "/apis/nope/versions",
+            "/apis/nope/versions/1",
+            "/portal/nope",
+            "/portal/nope/reference.md",
+            "/search?q=nothing",
+        ] {
+            let (st, _, page) = send(&h.app, get(path, &cookie)).await;
+            if path.starts_with("/search") {
+                assert_eq!(st, StatusCode::OK, "GET {path} is a page, not a 404: {page}");
+            } else {
+                assert_eq!(st, StatusCode::NOT_FOUND, "GET {path}: {page}");
+            }
+        }
+        for (path, body) in [
+            ("/apis/nope/status", form(&[("status", "published")])),
+            ("/apis/nope/upstream", form(&[("upstream", "http://x")])),
+            ("/apis/nope/policies", form(&[("route", "GET:/x")])),
+            ("/apis/nope/preset", form(&[("preset", "public")])),
+            ("/apis/nope/subscribers", form(&[("consumer", "c-1"), ("action", "subscribe")])),
+            ("/apis/nope/clone", String::new()),
+            ("/apis/nope/delete", String::new()),
+            ("/apis/nope/deploy", form(&[("reason", "a reason long enough to pass")])),
+            ("/apis/nope/rollback", form(&[("version", "1"), ("reason", "a reason long enough to pass")])),
+        ] {
+            let (st, _, page) = send(&h.app, post(path, body, &cookie)).await;
+            assert_eq!(st, StatusCode::NOT_FOUND, "POST {path}: {page}");
+        }
+        // Revoking an unknown consumer is idempotent: it redirects back to the list.
+        let (st, _, _) = send(&h.app, post("/consumers/c-nope/revoke", String::new(), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+    }
+
+    #[tokio::test]
+    async fn import_warnings_and_detail_banners() {
+        let h = harness();
+        let cookie = login(&h.app).await;
+        // No operationId: the spec is imported with a warning and the redirect carries the count.
+        let spec = "openapi: 3.0.0\ninfo:\n  title: Warned\n  version: \"1\"\npaths:\n  /ping:\n    get:\n      responses:\n        \"200\":\n          description: ok\n";
+        let (st, hdrs, _) = send(&h.app, post("/apis/import", form(&[("spec", spec), ("id", "warned")]), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        let loc = hdrs.get("location").unwrap().to_str().unwrap().to_string();
+        assert!(loc.contains("warnings="), "redirect carries the warning count: {loc}");
+
+        let (st, _, page) = send(&h.app, get("/apis/warned?warnings=1", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(page.contains("Imported with"), "the warning banner renders");
+        let (st, _, page) = send(&h.app, get("/apis/warned?deployed=2&ok=1", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(page.contains("Deployed v"), "the success banner renders");
+        let (st, _, page) = send(&h.app, get("/apis/warned?deployed=2&ok=0", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(page.contains("failed"), "the failure banner renders");
+        // Importing over an existing id replaces it, and the detail page still renders.
+        let (st, _, _) = send(&h.app, post("/apis/import", form(&[("spec", &petstore()), ("id", "warned")]), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+    }
+
+    #[tokio::test]
+    async fn consumers_page_playground_with_a_key_and_analytics_with_calls() {
+        let h = harness();
+        let cookie = login(&h.app).await;
+        import_pets(&h.app, &cookie).await;
+        let (st, _, _) = send(&h.app, post("/consumers", form(&[("name", "Acme"), ("email", "ops@acme.test"), ("api", "pets")]), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        let key = { h.state.store.lock().unwrap().list_consumers().unwrap()[0].key.clone() };
+        let (st, _, page) = send(&h.app, get("/consumers", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(page.contains("Acme"), "the consumer row renders");
+
+        // The playground with a subscribed key and a parameterised path, then an unknown key.
+        let (st, _, page) = send(&h.app, post("/try", form(&[("api", "pets"), ("method", "GET"), ("path", "/pets/42"), ("key", &key), ("pq", "yes")]), &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(page.contains("Playground"));
+        let (st, _, _) = send(&h.app, post("/try", form(&[("api", "pets"), ("method", "GET"), ("path", "/pets"), ("key", "isk_not_a_key")]), &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Analytics renders status cards, per-API counts and recent calls.
+        {
+            let store = h.state.store.lock().unwrap();
+            store.record_call("2026-12-23T00:00:00Z", "pets", None, "GET", "/pets", 500, "test").unwrap();
+            store.record_call("2026-12-23T00:00:01Z", "pets", None, "POST", "/pets", 201, "test").unwrap();
+        }
+        let (st, _, page) = send(&h.app, get("/analytics", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(page.contains("500"), "the status card renders: {page}");
+        let (st, _, _page) = send(&h.app, get("/analytics", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn enforce_refuses_import_rotation_and_signed_export_for_a_viewer() {
+        let h = harness();
+        let cookie = login(&h.app).await;
+        import_pets(&h.app, &cookie).await;
+        // A second console user: viewer only. The signed-in user's own roles decide, not the
+        // settings fallback, so this is how a real viewer is exercised.
+        {
+            let store = h.state.store.lock().unwrap();
+            store
+                .create_user(
+                    "u-viewer",
+                    "viewer@localhost",
+                    "Viewer",
+                    "default",
+                    "viewer",
+                    &dashboard_core::hash_password("viewer-pw"),
+                    &dashboard_core::now_rfc3339(),
+                )
+                .unwrap();
+        }
+        let viewer = login_as(&h.app, "viewer@localhost", "viewer-pw").await;
+        let (st, _, _) = send(&h.app, post("/authz/settings", form(&[("mode", "enforce")]), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+
+        let (st, _, page) = send(&h.app, post("/apis/import", form(&[("spec", &petstore()), ("id", "another")]), &viewer)).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "viewer import: {page}");
+        let (st, _, page) = send(&h.app, post("/pq/rotate", String::new(), &viewer)).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "viewer rotation: {page}");
+        let (st, _, page) = send(&h.app, get("/apis/pets/export.sig", &viewer)).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "viewer signed export: {page}");
+        // The viewer is not the API's admin, so it cannot publish either.
+        let (st, _, page) = send(&h.app, post("/apis/pets/status", form(&[("status", "published")]), &viewer)).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "viewer publish: {page}");
+        // The admin still can.
+        let (st, _, _) = send(&h.app, post("/apis/pets/status", form(&[("status", "published")]), &cookie)).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+    }
+
+    #[tokio::test]
+    async fn a_store_failure_renders_the_500_page_and_a_bad_traceparent_is_ignored() {
+        let h = harness();
+        let req = Request::builder()
+            .uri("/health")
+            .header("traceparent", "00-zzzz-bbbb-cc")
+            .body(Body::empty())
+            .unwrap();
+        let (st, hdrs, _) = send(&h.app, req).await;
+        assert_eq!(st, StatusCode::OK);
+        let out = hdrs.get("traceparent").unwrap().to_str().unwrap().to_string();
+        assert!(!out.contains("zzzz"), "a bad traceparent is not echoed: {out}");
+        assert!(parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-zz").is_none());
+
+        // Break the schema underneath the handlers: the AppError path renders the 500 page.
+        {
+            let store = h.state.store.lock().unwrap();
+            store.conn().execute_batch("DROP TABLE consumers").unwrap();
+        }
+        let (st, _, page) = send(&h.app, get("/consumers", "")).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(page.contains("Something went wrong"), "the 500 page: {page}");
+    }
+
+    #[test]
+    fn esc_handles_quotes() {
+        assert_eq!(esc("a\"b"), format!("a{}b", concat!("&", "quot;")));
     }
 }

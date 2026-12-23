@@ -157,4 +157,162 @@ mod tests {
         assert_eq!(attrs[0]["value"]["stringValue"], "home");
         assert_eq!(attrs[1]["value"]["intValue"], "200");
     }
+
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Mutex;
+
+    /// Env vars are process-wide: the tests that set `OTEL_EXPORTER_OTLP_ENDPOINT` take turns.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// SAFETY: every test that writes this process-wide variable holds `ENV_LOCK`.
+    fn set_env(k: &str, v: &str) {
+        unsafe { std::env::set_var(k, v) }
+    }
+
+    /// SAFETY: as `set_env`.
+    fn unset_env(k: &str) {
+        unsafe { std::env::remove_var(k) }
+    }
+
+    /// A one-shot HTTP sink on loopback: answers 200 and hands back the request it saw.
+    fn sink() -> (String, std::thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            sock.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+            let mut buf: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let n = sock.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&buf).to_string();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    if body.len() >= len {
+                        break;
+                    }
+                }
+            }
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+            String::from_utf8_lossy(&buf).to_string()
+        });
+        (format!("http://127.0.0.1:{port}"), handle)
+    }
+
+    #[test]
+    fn post_json_sends_a_well_formed_http_request() {
+        let (base, handle) = sink();
+        let body = span_payload(
+            "http.request",
+            "4bf92f3577b34da6a3ce929d0e0e4736",
+            "6c92c0c7f70c8561",
+            "00f067aa0ba902b7",
+            1000,
+            1005,
+            &[],
+        )
+        .to_string();
+        post_json(&format!("{base}/v1/traces"), &body).expect("post to loopback");
+        let seen = handle.join().expect("sink");
+        assert!(seen.starts_with("POST /v1/traces HTTP/1.1"), "request line: {}", &seen[..seen.len().min(40)]);
+        assert!(seen.contains("Content-Type: application/json"));
+        assert!(seen.contains(&format!("Content-Length: {}", body.len())));
+        assert!(seen.contains("\"name\":\"http.request\""), "the body is the OTLP payload");
+    }
+
+    #[test]
+    fn emit_does_nothing_without_an_endpoint_and_refuses_https() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unset_env("OTEL_EXPORTER_OTLP_ENDPOINT");
+        emit("http.request", "4bf92f3577b34da6a3ce929d0e0e4736", "6c92c0c7f70c8561", "", 1, 2, &[("k", Attr::from("v"))]);
+        // Whitespace counts as unset; an https:// base is skipped with a note (no TLS client here).
+        set_env("OTEL_EXPORTER_OTLP_ENDPOINT", "   ");
+        emit("http.request", "4bf92f3577b34da6a3ce929d0e0e4736", "6c92c0c7f70c8561", "", 1, 2, &[]);
+        set_env("OTEL_EXPORTER_OTLP_ENDPOINT", "https://collector.example.invalid");
+        emit("http.request", "4bf92f3577b34da6a3ce929d0e0e4736", "6c92c0c7f70c8561", "", 1, 2, &[("k", Attr::from(7i64))]);
+        unset_env("OTEL_EXPORTER_OTLP_ENDPOINT");
+    }
+
+    #[test]
+    fn emit_posts_the_span_to_a_collector_and_trims_the_base_url() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (base, handle) = sink();
+        set_env("OTEL_EXPORTER_OTLP_ENDPOINT", &format!(" {base}/ "));
+        emit(
+            "http.request",
+            "4bf92f3577b34da6a3ce929d0e0e4736",
+            "6c92c0c7f70c8561",
+            "00f067aa0ba902b7",
+            1000,
+            1005,
+            &[("http.route", Attr::from("home")), ("http.response.status_code", Attr::from(200u16))],
+        );
+        let seen = handle.join().expect("the spawned exporter must post");
+        unset_env("OTEL_EXPORTER_OTLP_ENDPOINT");
+        assert!(seen.starts_with("POST /v1/traces HTTP/1.1"), "trailing slash trimmed, path appended: {}", &seen[..seen.len().min(60)]);
+        assert!(seen.contains("http.route"));
+        assert!(seen.contains("\"intValue\":\"200\""));
+    }
+
+    #[test]
+    fn emit_to_a_closed_port_fails_quietly() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // A port that was just bound and dropped: the export fails and is only noted on stderr.
+        let port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        assert!(post_json(&format!("http://127.0.0.1:{port}/v1/traces"), "{}").is_err());
+        // No path at all: the request path defaults to "/".
+        let (base, handle) = sink();
+        let host_only = base.trim_start_matches("http://").to_string();
+        post_json(&format!("http://{host_only}"), "{}").expect("post to host without a path");
+        let seen = handle.join().expect("sink");
+        assert!(seen.starts_with("POST / HTTP/1.1"), "default path: {}", &seen[..seen.len().min(30)]);
+    }
+
+    #[test]
+    fn attributes_convert_from_owned_strings_and_integers() {
+        match Attr::from(String::from("x")) {
+            Attr::Str(s) => assert_eq!(s, "x"),
+            other => panic!("expected Str, got {other:?}"),
+        }
+        match Attr::from(7i64) {
+            Attr::Int(v) => assert_eq!(v, 7),
+            other => panic!("expected Int, got {other:?}"),
+        }
+        match Attr::from(404u16) {
+            Attr::Int(v) => assert_eq!(v, 404),
+            other => panic!("expected Int, got {other:?}"),
+        }
+    }
+
+    /// The same code path against a **real public HTTP service** — opt in, never in CI:
+    ///
+    /// ```sh
+    /// cargo test -p dashboard-core --lib -- --ignored public_http
+    /// ```
+    ///
+    /// `post_json` speaks plain HTTP only (no TLS client in this crate), so the target must be an
+    /// `http://` endpoint; httpbin.org echoes the request back with 200.
+    #[test]
+    #[ignore = "touches the public internet (http://httpbin.org)"]
+    fn public_http_endpoint_accepts_the_span() {
+        let (base, handle) = sink();
+        let _ = (base, handle); // loopback is the deterministic twin; this one leaves 127.0.0.1
+        let body = span_payload("http.request", "4bf92f3577b34da6a3ce929d0e0e4736", "6c92c0c7f70c8561", "", 1, 2, &[]).to_string();
+        post_json("http://httpbin.org/post", &body).expect("httpbin.org must accept the POST");
+    }
 }

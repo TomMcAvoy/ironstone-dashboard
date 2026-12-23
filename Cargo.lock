@@ -410,10 +410,12 @@ dependencies = [
  "axum",
  "dashboard-core",
  "hex",
+ "http-body-util",
  "maud",
  "serde",
  "serde_json",
  "tokio",
+ "tower",
 ]
 
 [[package]]
