@@ -461,6 +461,7 @@ struct ImportForm {
 
 async fn import_submit(
     State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
     Form(form): Form<ImportForm>,
 ) -> Result<Response, AppError> {
     let now = dashboard_core::now_rfc3339();
@@ -470,6 +471,16 @@ async fn import_submit(
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| dashboard_core::model::DEFAULT_TENANT.to_string());
+    if let Some(d) = gate_import(
+        &st,
+        &headers,
+        &tenant,
+        &sha256_hex(&form.spec),
+        "importSpec",
+        "import",
+    ) {
+        return Ok(forbidden("Import denied", &d, "/apis/import"));
+    }
     match import_document(&form.spec, form.id.as_deref(), &upstream, &now) {
         Ok(mut outcome) => {
             outcome.api.tenant = tenant.clone();
@@ -735,10 +746,26 @@ struct StatusForm {
 
 async fn set_status(
     State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Form(form): Form<StatusForm>,
 ) -> Result<Response, AppError> {
     let status = Status::parse(&form.status).unwrap_or(Status::Draft);
+    let api = {
+        let store = st.store.lock().unwrap();
+        store.get(&id)?
+    };
+    let Some(api) = api else {
+        return Ok(not_found(&format!("no API with id '{id}'")));
+    };
+    let (cedar, relation) = if status == Status::Published {
+        ("publish", "publisher")
+    } else {
+        ("edit", "editor")
+    };
+    if let Some(d) = gate_api_change(&st, &headers, &api, cedar, relation, &id) {
+        return Ok(forbidden("Status change denied", &d, &format!("/apis/{id}")));
+    }
     {
         let now = dashboard_core::now_rfc3339();
         let store = st.store.lock().unwrap();
@@ -755,9 +782,20 @@ struct UpstreamForm {
 
 async fn set_upstream(
     State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Form(form): Form<UpstreamForm>,
 ) -> Result<Response, AppError> {
+    let api = {
+        let store = st.store.lock().unwrap();
+        store.get(&id)?
+    };
+    let Some(api) = api else {
+        return Ok(not_found(&format!("no API with id '{id}'")));
+    };
+    if let Some(d) = gate_api_change(&st, &headers, &api, "edit", "editor", &id) {
+        return Ok(forbidden("Upstream change denied", &d, &format!("/apis/{id}")));
+    }
     {
         let now = dashboard_core::now_rfc3339();
         let store = st.store.lock().unwrap();
@@ -806,9 +844,20 @@ struct PoliciesForm {
 
 async fn set_policies(
     State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Form(form): Form<PoliciesForm>,
 ) -> Result<Response, AppError> {
+    let api = {
+        let store = st.store.lock().unwrap();
+        store.get(&id)?
+    };
+    let Some(api) = api else {
+        return Ok(not_found(&format!("no API with id '{id}'")));
+    };
+    if let Some(d) = gate_api_change(&st, &headers, &api, "edit", "editor", &id) {
+        return Ok(forbidden("Policy edit denied", &d, &format!("/apis/{id}")));
+    }
     let policies = Policies {
         auth_required: form.auth_required.is_some(),
         rate_limit: if form.rate_enabled.is_some() {
@@ -858,12 +907,23 @@ struct PresetForm {
 
 async fn apply_preset(
     State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Form(form): Form<PresetForm>,
 ) -> Result<Response, AppError> {
     let Some(preset) = Preset::parse(&form.preset) else {
         return Ok((StatusCode::BAD_REQUEST, "unknown preset").into_response());
     };
+    let api = {
+        let store = st.store.lock().unwrap();
+        store.get(&id)?
+    };
+    let Some(api) = api else {
+        return Ok(not_found(&format!("no API with id '{id}'")));
+    };
+    if let Some(d) = gate_api_change(&st, &headers, &api, "edit", "editor", &id) {
+        return Ok(forbidden("Preset denied", &d, &format!("/apis/{id}")));
+    }
     let now = dashboard_core::now_rfc3339();
     {
         let store = st.store.lock().unwrap();
@@ -1119,9 +1179,13 @@ struct CreateConsumerForm {
 
 async fn create_consumer(
     State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
     Form(form): Form<CreateConsumerForm>,
 ) -> Result<Response, AppError> {
     let now = dashboard_core::now_rfc3339();
+    if let Some(d) = gate_import(&st, &headers, "default", "", "manageIdentity", "consumer") {
+        return Ok(forbidden("Consumer creation denied", &d, "/consumers"));
+    }
     let email = form.email.as_deref().filter(|e| !e.trim().is_empty());
     {
         let store = st.store.lock().unwrap();
@@ -1136,9 +1200,13 @@ async fn create_consumer(
 
 async fn revoke_consumer(
     State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Response, AppError> {
     let now = dashboard_core::now_rfc3339();
+    if let Some(d) = gate_import(&st, &headers, "default", "", "manageIdentity", &id) {
+        return Ok(forbidden("Consumer revocation denied", &d, "/consumers"));
+    }
     {
         let store = st.store.lock().unwrap();
         store.revoke_consumer(&id)?;
@@ -1155,10 +1223,21 @@ struct SubscribeForm {
 
 async fn subscribe(
     State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Form(form): Form<SubscribeForm>,
 ) -> Result<Response, AppError> {
     let now = dashboard_core::now_rfc3339();
+    let api = {
+        let store = st.store.lock().unwrap();
+        store.get(&id)?
+    };
+    let Some(api) = api else {
+        return Ok(not_found(&format!("no API with id '{id}'")));
+    };
+    if let Some(d) = gate_api_change(&st, &headers, &api, "edit", "editor", &id) {
+        return Ok(forbidden("Subscription change denied", &d, &format!("/apis/{id}")));
+    }
     {
         let store = st.store.lock().unwrap();
         if form.action == "unsubscribe" {
@@ -1176,9 +1255,20 @@ async fn subscribe(
 
 async fn delete_api(
     State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Response, AppError> {
     let now = dashboard_core::now_rfc3339();
+    let api = {
+        let store = st.store.lock().unwrap();
+        store.get(&id)?
+    };
+    let Some(api) = api else {
+        return Ok(not_found(&format!("no API with id '{id}'")));
+    };
+    if let Some(d) = gate_api_change(&st, &headers, &api, "edit", "editor", &id) {
+        return Ok(forbidden("Delete denied", &d, &format!("/apis/{id}")));
+    }
     {
         let store = st.store.lock().unwrap();
         store.delete(&id)?;
@@ -1189,9 +1279,20 @@ async fn delete_api(
 
 async fn clone_api(
     State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Response, AppError> {
     let now = dashboard_core::now_rfc3339();
+    let api = {
+        let store = st.store.lock().unwrap();
+        store.get(&id)?
+    };
+    let Some(api) = api else {
+        return Ok(not_found(&format!("no API with id '{id}'")));
+    };
+    if let Some(d) = gate_api_change(&st, &headers, &api, "edit", "editor", &id) {
+        return Ok(forbidden("Clone denied", &d, &format!("/apis/{id}")));
+    }
     let new_id = {
         let mut store = st.store.lock().unwrap();
         let Some(api) = store.get(&id)? else {
@@ -1966,6 +2067,138 @@ fn require_session(
     let now = dashboard_core::now_rfc3339();
     let _ = store.audit(&now, "dashboard", "authz", target, &decision.audit());
     Some(decision)
+}
+
+/// The gate for an API change (policies, upstream, preset, publish, delete, subscribe, clone).
+///
+/// `cedar_action` is the Cedar action (`edit` or `publish`), `relation` the OpenFGA relation on
+/// `api:<id>`. Returns the denial to show when the change must be refused (392/403 in enforce
+/// mode); `None` means carry on — allowed, or recorded-and-allowed in `would_deny`.
+fn gate_api_change(
+    st: &Arc<AppState>,
+    headers: &HeaderMap,
+    api: &dashboard_core::Api,
+    cedar_action: &str,
+    relation: &str,
+    target: &str,
+) -> Option<dashboard_core::AuthzDecision> {
+    let (actor, principal) = authz_actor(st, headers);
+    let mode = authz_mode(st);
+    if let Some(d) = require_session(st, &principal, cedar_action, target) {
+        return Some(d);
+    }
+    let tenant_ref = dashboard_core::authz::TenantRef::active(&api.tenant);
+    let cedar = if cedar_action == "publish" {
+        dashboard_core::authz::publish(&actor, &tenant_ref, &api_ref_of(api), &api.tenant)
+    } else {
+        dashboard_core::authz::edit(&actor, &tenant_ref, &api_ref_of(api), &api.tenant)
+    };
+    let object = format!("api:{}", api.id);
+    let related = match &principal {
+        Some(email) => {
+            let rels = st.relations.lock().unwrap();
+            rels.check(&format!("user:{email}"), relation, &object)
+        }
+        None => false,
+    };
+    let decision = if cedar.is_allow() && !related {
+        dashboard_core::AuthzDecision {
+            outcome: dashboard_core::AuthzOutcome::Deny,
+            policy_ids: Vec::new(),
+            detail: format!(
+                "no relationship: user:{} is not {relation} of {object}",
+                principal.clone().unwrap_or_else(|| "(no sign-in)".to_string())
+            ),
+        }
+    } else {
+        cedar
+    };
+    {
+        let store = st.store.lock().unwrap();
+        let now = dashboard_core::now_rfc3339();
+        let _ = store.audit(
+            &now,
+            &actor.name,
+            "authz",
+            target,
+            &format!(
+                "{} relation={relation}:{} mode={}",
+                decision.audit(),
+                if related { "yes" } else { "no" },
+                mode.as_str()
+            ),
+        );
+    }
+    if !decision.is_allow() && mode == dashboard_core::AuthzMode::Enforce {
+        Some(decision)
+    } else {
+        None
+    }
+}
+
+/// The gate for a tenant-level create — an import, a clone, a consumer — Cedar
+/// `importSpec`/`manageIdentity` on the tenant and the OpenFGA relation `admin` on
+/// `tenant:<slug>`.
+fn gate_import(
+    st: &Arc<AppState>,
+    headers: &HeaderMap,
+    tenant: &str,
+    spec_sha256: &str,
+    cedar_action: &str,
+    target: &str,
+) -> Option<dashboard_core::AuthzDecision> {
+    let (actor, principal) = authz_actor(st, headers);
+    let mode = authz_mode(st);
+    if let Some(d) = require_session(st, &principal, cedar_action, target) {
+        return Some(d);
+    }
+    let tenant_ref = dashboard_core::authz::TenantRef::active(tenant);
+    let cedar = if cedar_action == "manageIdentity" {
+        dashboard_core::authz::manage_identity(&actor, &tenant_ref, "consumer")
+    } else {
+        dashboard_core::authz::import_spec(&actor, &tenant_ref, spec_sha256)
+    };
+    let object = format!("tenant:{tenant}");
+    let related = match &principal {
+        Some(email) => {
+            let rels = st.relations.lock().unwrap();
+            rels.check(&format!("user:{email}"), "admin", &object)
+        }
+        None => false,
+    };
+    let decision = if cedar.is_allow() && !related {
+        dashboard_core::AuthzDecision {
+            outcome: dashboard_core::AuthzOutcome::Deny,
+            policy_ids: Vec::new(),
+            detail: format!(
+                "no relationship: user:{} is not admin of {object}",
+                principal.clone().unwrap_or_else(|| "(no sign-in)".to_string())
+            ),
+        }
+    } else {
+        cedar
+    };
+    {
+        let store = st.store.lock().unwrap();
+        let now = dashboard_core::now_rfc3339();
+        let _ = store.audit(
+            &now,
+            &actor.name,
+            "authz",
+            target,
+            &format!(
+                "{} relation=admin:{} mode={}",
+                decision.audit(),
+                if related { "yes" } else { "no" },
+                mode.as_str()
+            ),
+        );
+    }
+    if !decision.is_allow() && mode == dashboard_core::AuthzMode::Enforce {
+        Some(decision)
+    } else {
+        None
+    }
 }
 
 /// 403 with the Cedar decision on the page.

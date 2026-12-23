@@ -8,8 +8,8 @@
 #   scripts/e2e-authz.sh
 #
 # What it proves, in order: sign-in and sessions; the Cedar policy set compiled in (27 policies);
-# a reason is required; would_deny vs enforce; enforce needs a session; Cedar's MFA and
-# reason forbids; the relationship boundary across tenants; versioning; rollback as a new
+# a reason is required; would_deny vs enforce; enforce needs a session on every mutation;
+# Cedar's MFA forbid; the relationship boundary across tenants; versioning; rollback as a new
 # version; the ledger; batch deploy; the PQ identity; sign-out.
 
 set -u
@@ -98,11 +98,13 @@ req GET /authz -b "$JAR"
 check "authz page renders, 27 policies loaded" 200 "$CODE" "$OUT" "Policies loaded (27)" "Signed in as" "would_deny"
 grep -q "forbid-deploy-without-reason" "$OUT" && pass "policy ids come from the compiled set" || fail "policy ids from the compiled set"
 
-echo "== import and publish (tenant default)"
+echo "== import and publish (tenant default, would_deny)"
 req POST /apis/import -b "$JAR" --data-urlencode "spec@examples/petstore.yaml" --data-urlencode "id=pets"
 check "import petstore" 303 "$CODE" "$OUT"
-req POST /apis/pets/status -d "status=published"
+req POST /apis/pets/status -b "$JAR" -d "status=published"
 check "publish pets" 303 "$CODE" "$OUT"
+req GET /audit
+check "import and publish are authorized (Cedar + relation)" 200 "$CODE" "$OUT" "permit-admin-actions" "relation=admin:yes" "relation=publisher:yes"
 
 echo "== a deployment must carry a reason"
 req POST /apis/pets/deploy -b "$JAR" -d "reason="
@@ -122,17 +124,38 @@ grep -q '"tenant":"default"' "$DEPLOY/default/pets/v1.json" \
 req GET /audit
 check "audit records the Cedar allow" 200 "$CODE" "$OUT" "authz.decision=allow policy=permit-deploy-admin" "relation=deployer:yes"
 
-echo "== enforce: a change needs a session"
+echo "== a second tenant is out of reach"
+req POST /apis/import -b "$JAR" --data-urlencode "spec@examples/petstore.yaml" --data-urlencode "id=pets-acme" --data-urlencode "tenant=acme"
+check "cross-tenant import is recorded as a deny in would_deny" 303 "$CODE" "$OUT"
+req GET /audit
+check "audit shows the relationship refusal for acme" 200 "$CODE" "$OUT" "relation=admin:no"
+
+echo "== enforce: every mutation needs a session"
 req POST /authz/settings -b "$JAR" -d "mode=enforce"
 check "switch to enforce" 303 "$CODE" "$OUT"
 req POST /apis/pets/deploy --data-urlencode "reason=no session, enforce mode"
 check "anonymous deploy is 403 'no session'" 403 "$CODE" "$OUT" "no session"
 [ -f "$DEPLOY/default/pets/v2.json" ] && fail "refusal created no version (v2 exists)" || pass "refusal created no version"
+req POST /apis/pets/status -d "status=draft"
+check "anonymous unpublish is 403" 403 "$CODE" "$OUT" "no session"
+req POST /apis/pets/preset -d "preset=public"
+check "anonymous preset is 403" 403 "$CODE" "$OUT" "no session"
+req POST /consumers -d "name=sneaky"
+check "anonymous consumer create is 403" 403 "$CODE" "$OUT" "no session"
+req POST /apis/pets/delete
+check "anonymous delete is 403" 403 "$CODE" "$OUT" "no session"
 req POST /apis/pets/deploy -b "$JAR" --data-urlencode "reason=signed in, MFA on, reason given"
 check "signed-in admin deploys v2 in enforce" 303 "$CODE" "$OUT"
 [ -f "$DEPLOY/default/pets/v2.json" ] && pass "v2 written" || fail "v2 written"
 req GET /audit
 check "audit records the relationship" 200 "$CODE" "$OUT" "relation=deployer:yes" "permit-deploy-admin"
+
+echo "== the second tenant's API is still out of reach while enforcing"
+req POST /apis/pets-acme/status -b "$JAR" -d "status=published"
+check "cross-tenant publish is 403 by relationship" 403 "$CODE" "$OUT" "no relationship"
+req POST /apis/pets-acme/deploy -b "$JAR" --data-urlencode "reason=admin of default must not deploy acme"
+check "cross-tenant deploy is 403 by relationship" 403 "$CODE" "$OUT" "no relationship"
+[ -f "$DEPLOY/acme/pets-acme/v1.json" ] && fail "cross-tenant refusal wrote a file" || pass "cross-tenant refusal wrote nothing"
 
 echo "== Cedar's MFA forbid, seen through the fallback actor in would_deny"
 req POST /authz/settings -b "$JAR" -d "mode=would_deny"
@@ -145,15 +168,6 @@ check "audit shows forbid-write-without-mfa" 200 "$CODE" "$OUT" "forbid-write-wi
 req POST /authz/settings -b "$JAR" -d "mfa=true"
 req POST /authz/settings -b "$JAR" -d "mode=enforce"
 check "back to MFA on and enforce" 303 "$CODE" "$OUT"
-
-echo "== a second tenant is out of reach"
-req POST /apis/import -b "$JAR" --data-urlencode "spec@examples/petstore.yaml" --data-urlencode "id=pets-acme" --data-urlencode "tenant=acme"
-check "import into tenant acme" 303 "$CODE" "$OUT"
-req POST /apis/pets-acme/status -d "status=published"
-check "publish pets-acme" 303 "$CODE" "$OUT"
-req POST /apis/pets-acme/deploy -b "$JAR" --data-urlencode "reason=admin of default must not deploy acme"
-check "cross-tenant deploy is 403 (relationship)" 403 "$CODE" "$OUT" "no relationship"
-[ -f "$DEPLOY/acme/pets-acme/v1.json" ] && fail "cross-tenant refusal wrote a file" || pass "cross-tenant refusal wrote nothing"
 
 echo "== versioning, diff and rollback"
 req GET /apis/pets/versions -b "$JAR"
@@ -174,8 +188,11 @@ check "ledger lists the deployments" 200 "$CODE" "$OUT" "default" "pets" "ok" "f
 req GET "/deployments?tenant=default" -b "$JAR"
 check "ledger filters by tenant" 200 "$CODE" "$OUT" "default"
 req POST /deploy-all -b "$JAR" --data-urlencode "tenant=acme" --data-urlencode "reason=batch deploy for acme only"
-check "batch deploy reports per API" 200 "$CODE" "$OUT" "pets-acme" "failed"
-[ -f "$DEPLOY/acme/pets-acme/v1.json" ] && fail "batch deploy should have failed for acme" || pass "batch deploy refused acme and wrote nothing"
+check "batch deploy has nothing published in acme to deploy" 200 "$CODE" "$OUT" "No published APIs to deploy"
+[ -f "$DEPLOY/acme/pets-acme/v1.json" ] && fail "batch deploy wrote acme" || pass "batch deploy wrote nothing for acme"
+req POST /deploy-all -b "$JAR" --data-urlencode "tenant=default" --data-urlencode "reason=batch deploy for the default tenant"
+check "batch deploy for default deploys pets" 200 "$CODE" "$OUT" "pets" "deployed"
+[ -f "$DEPLOY/default/pets/v5.json" ] && pass "batch deploy created v5" || fail "batch deploy created v5"
 
 echo "== post-quantum endpoints are gated too"
 req GET /apis/pets/export.sig -b "$JAR" -D "$HDR"

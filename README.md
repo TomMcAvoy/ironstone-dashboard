@@ -17,9 +17,9 @@ Port **8096** sits in the project dev-server range (8081–8099); 8080 belongs t
 gateway on the shared host and 8095 to the `scottish-mathematics` site.
 
 ```sh
-cargo test --workspace     # 70 tests
+cargo test --workspace     # 73 tests
 
-scripts/e2e-authz.sh       # 51 end-to-end checks against a live server (worth running before a release)
+scripts/e2e-authz.sh       # 59 end-to-end checks against a live server (worth running before a release)
 ```
 
 ```sh
@@ -121,8 +121,11 @@ The short version:
 - **The relationship graph is in-process, not a running OpenFGA.** The tuples and the model are
   OpenFGA's (`policies/openfga/model.fga`) and the evaluator implements its semantics for the
   types the dashboard uses; pointing `check` at a real OpenFGA store is a swap of that one
-  function. Only `deploy`, `rollback`, signed export and PQ rotation are gated so far — the
-  other mutations still run on the settings actor.
+  function. Every mutation is gated (import, publish, policy edits, preset, upstream, delete,
+  clone, consumers, subscribe, deploy, rollback, deploy-all, signed export, PQ rotation) — but
+  a *read* is not filtered by tenant yet: anyone who can reach the server can list every API.
+- **Consumers are not tenant-scoped.** Consumer creation and revocation are authorized against
+  the `default` tenant, because the `consumers` table has no tenant column yet.
 - **Keys are pilot-grade.** `new_api_key()` mixes the clock and a counter; the gateway's own
   key store is where production keys are minted.
 - **The playground simulates; it does not proxy.** It evaluates the route table and policies

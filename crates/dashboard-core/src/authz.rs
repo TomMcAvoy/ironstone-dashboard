@@ -386,6 +386,90 @@ pub fn rollback(
     )
 }
 
+/// Authorize an edit of an API: its policies, its upstream, a preset, a delete, a subscription.
+pub fn edit(actor: &Actor, tenant: &TenantRef, api: &ApiRef, api_tenant: &str) -> Decision {
+    let entities = json!([
+        admin_user_for(actor, api_tenant),
+        tenant_entity(tenant),
+        api_entity(api),
+    ]);
+    let context = json!({
+        "tenant": api_tenant,
+        "tenantStatus": tenant.status,
+        "mfa": actor.mfa,
+    });
+    evaluate(
+        r#"Ironstone::Action::"edit""#,
+        &format!(r#"Ironstone::AdminUser::"{}""#, actor.name),
+        &format!(r#"Ironstone::Api::"{}""#, api.id),
+        entities,
+        context,
+    )
+}
+
+/// Authorize publishing or unpublishing an API.
+pub fn publish(actor: &Actor, tenant: &TenantRef, api: &ApiRef, api_tenant: &str) -> Decision {
+    let entities = json!([
+        admin_user_for(actor, api_tenant),
+        tenant_entity(tenant),
+        api_entity(api),
+    ]);
+    let context = json!({
+        "tenant": api_tenant,
+        "tenantStatus": tenant.status,
+        "mfa": actor.mfa,
+    });
+    evaluate(
+        r#"Ironstone::Action::"publish""#,
+        &format!(r#"Ironstone::AdminUser::"{}""#, actor.name),
+        &format!(r#"Ironstone::Api::"{}""#, api.id),
+        entities,
+        context,
+    )
+}
+
+/// Authorize importing a spec (or cloning an API) into a tenant.
+pub fn import_spec(actor: &Actor, tenant: &TenantRef, spec_sha256: &str) -> Decision {
+    let entities = json!([
+        admin_user_for(actor, &tenant.slug),
+        tenant_entity(tenant),
+    ]);
+    let context = json!({
+        "tenant": tenant.slug,
+        "tenantStatus": tenant.status,
+        "mfa": actor.mfa,
+        "specSha256": spec_sha256,
+    });
+    evaluate(
+        r#"Ironstone::Action::"importSpec""#,
+        &format!(r#"Ironstone::AdminUser::"{}""#, actor.name),
+        &format!(r#"Ironstone::Tenant::"{}""#, tenant.slug),
+        entities,
+        context,
+    )
+}
+
+/// Authorize managing an identity object (a consumer, a key) in a tenant.
+pub fn manage_identity(actor: &Actor, tenant: &TenantRef, object_kind: &str) -> Decision {
+    let entities = json!([
+        admin_user_for(actor, &tenant.slug),
+        tenant_entity(tenant),
+    ]);
+    let context = json!({
+        "tenant": tenant.slug,
+        "tenantStatus": tenant.status,
+        "mfa": actor.mfa,
+        "objectKind": object_kind,
+    });
+    evaluate(
+        r#"Ironstone::Action::"manageIdentity""#,
+        &format!(r#"Ironstone::AdminUser::"{}""#, actor.name),
+        &format!(r#"Ironstone::Tenant::"{}""#, tenant.slug),
+        entities,
+        context,
+    )
+}
+
 /// Authorize a signed export (the provisioning document under the post-quantum identity).
 pub fn export_signed(actor: &Actor, tenant: &TenantRef, api: &ApiRef, api_tenant: &str) -> Decision {
     let entities = json!([
@@ -652,6 +736,37 @@ mod tests {
         let no_seed = rotate_key(&admin(), &tenant(), false);
         assert_eq!(no_seed.outcome, Outcome::Deny, "{}", no_seed.audit());
         assert!(no_seed.audit().starts_with("authz.decision=deny"), "{}", no_seed.audit());
+    }
+
+    #[test]
+    fn editing_and_publishing_an_api_need_an_admin_and_are_denied_to_a_viewer() {
+        let ok_edit = edit(&admin(), &tenant(), &api(), "acme");
+        assert!(ok_edit.is_allow(), "{}", ok_edit.audit());
+        let ok_pub = publish(&admin(), &tenant(), &api(), "acme");
+        assert!(ok_pub.is_allow(), "{}", ok_pub.audit());
+        let viewer = Actor::console("viewer", true);
+        assert!(!edit(&viewer, &tenant(), &api(), "acme").is_allow());
+        assert!(!publish(&viewer, &tenant(), &api(), "acme").is_allow());
+        let no_mfa = Actor::console("admin", false);
+        assert!(!edit(&no_mfa, &tenant(), &api(), "acme").is_allow());
+    }
+
+    #[test]
+    fn managing_identity_objects_needs_an_admin() {
+        let ok = manage_identity(&admin(), &tenant(), "consumer");
+        assert!(ok.is_allow(), "{}", ok.audit());
+        let viewer = manage_identity(&Actor::console("viewer", true), &tenant(), "consumer");
+        assert_eq!(viewer.outcome, Outcome::Deny, "{}", viewer.audit());
+    }
+
+    #[test]
+    fn importing_a_spec_needs_an_admin_with_mfa_in_the_same_tenant() {
+        let ok = import_spec(&admin(), &tenant(), "sha");
+        assert!(ok.is_allow(), "{}", ok.audit());
+        let viewer = import_spec(&Actor::console("viewer", true), &tenant(), "sha");
+        assert_eq!(viewer.outcome, Outcome::Deny, "{}", viewer.audit());
+        let no_mfa = import_spec(&Actor::console("admin", false), &tenant(), "sha");
+        assert_eq!(no_mfa.outcome, Outcome::Deny, "{}", no_mfa.audit());
     }
 
     #[test]
