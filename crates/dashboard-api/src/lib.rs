@@ -53,6 +53,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/apis/{id}/export.pq", get(export_pq))
         .route("/pq", get(pq_page))
         .route("/pq/rotate", post(pq_rotate))
+        .route("/authz", get(authz_page))
+        .route("/authz/settings", post(authz_settings))
         .route("/apis/{id}/export.yaml", get(export_yaml_route))
         .route("/apis/{id}/spec", get(spec_text))
         .route("/apis/{id}/subscribers", post(subscribe))
@@ -297,6 +299,7 @@ fn page(title: &str, body: MaudHtml) -> String {
                         a href="/try" { "Playground" }
                         a href="/analytics" { "Analytics" }
                         a href="/pq" { "PQ" }
+                        a href="/authz" { "Authz" }
                         a href="/audit" { "Audit" }
                     }
                     form class="navsearch" method="get" action="/search" {
@@ -1416,6 +1419,25 @@ async fn pq_page(State(st): State<Arc<AppState>>) -> Result<Html<String>, AppErr
 
 async fn pq_rotate(State(st): State<Arc<AppState>>) -> Result<Response, AppError> {
     let now = dashboard_core::now_rfc3339();
+    // Cedar decides: one admin, MFA, and the seed in hand — the dashboard holds the seed, so
+    // `holdsSeed` is true only because the identity exists in the store.
+    let actor = authz_actor(&st);
+    let mode = authz_mode(&st);
+    let tenant_ref = dashboard_core::authz::TenantRef::active("default");
+    let decision = dashboard_core::authz::rotate_key(&actor, &tenant_ref, true);
+    {
+        let store = st.store.lock().unwrap();
+        store.audit(
+            &now,
+            "dashboard",
+            "authz",
+            "pq-identity",
+            &format!("{} mode={}", decision.audit(), mode.as_str()),
+        )?;
+    }
+    if !decision.is_allow() && mode == dashboard_core::AuthzMode::Enforce {
+        return Ok(forbidden("Rotation denied", &decision, "/pq"));
+    }
     {
         let store = st.store.lock().unwrap();
         let id = store.rotate_pq_identity()?;
@@ -1437,6 +1459,25 @@ async fn export_sig(
     let Some(api) = api else {
         return Ok(not_found(&format!("no API with id '{id}'")));
     };
+    // Cedar decides: a signed export is the provisioning document under the PQ identity.
+    let actor = authz_actor(&st);
+    let mode = authz_mode(&st);
+    let tenant_ref = dashboard_core::authz::TenantRef::active(&api.tenant);
+    let decision = dashboard_core::authz::export_signed(&actor, &tenant_ref, &api_ref_of(&api), &api.tenant);
+    {
+        let store = st.store.lock().unwrap();
+        let now = dashboard_core::now_rfc3339();
+        store.audit(
+            &now,
+            "dashboard",
+            "authz",
+            &api.id,
+            &format!("{} mode={}", decision.audit(), mode.as_str()),
+        )?;
+    }
+    if !decision.is_allow() && mode == dashboard_core::AuthzMode::Enforce {
+        return Ok(forbidden("Signed export denied", &decision, &format!("/apis/{}", api.id)));
+    }
     let pq = pq_of(&st)?;
     let doc = export_document(&api);
     let bytes = serde_json::to_vec(&doc).unwrap_or_default();
@@ -1594,27 +1635,124 @@ fn stamp_release(mut doc: serde_json::Value, version: i64, reason: &str) -> Stri
     document_text(&doc)
 }
 
-/// Record a new immutable version and deliver it. `None` when the API does not exist.
+/// Who is acting, and with what roles: the console actor, from settings until the console has a
+/// sign-in (`authz.roles`, `authz.mfa`).
+fn authz_actor(st: &Arc<AppState>) -> dashboard_core::authz::Actor {
+    let store = st.store.lock().unwrap();
+    let roles = store
+        .get_setting("authz.roles")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "admin".to_string());
+    let mfa = store
+        .get_setting("authz.mfa")
+        .ok()
+        .flatten()
+        .map(|v| !v.trim().eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
+    dashboard_core::authz::Actor::console(&roles, mfa)
+}
+
+/// The Cedar entity attributes the dashboard knows about an API.
+fn api_ref_of(api: &dashboard_core::Api) -> dashboard_core::authz::ApiRef {
+    dashboard_core::authz::ApiRef {
+        id: api.id.clone(),
+        tenant: api.tenant.clone(),
+        status: api.status.as_str().to_string(),
+        base_path: api.base_path.clone(),
+        upstream: api.upstream.clone(),
+        routes: api.routes.len(),
+    }
+}
+
+/// `would_deny` (decide and record, the dual-run) or `enforce` (refuse with 403).
+fn authz_mode(st: &Arc<AppState>) -> dashboard_core::AuthzMode {
+    let setting = {
+        let store = st.store.lock().unwrap();
+        store.get_setting("authz.mode").ok().flatten()
+    };
+    dashboard_core::authz::mode(setting.as_deref())
+}
+
+/// The outcome of one delivery attempt: the version created (None when authorization refused it
+/// in enforce mode), what the target answered, and the authorization decision.
+struct Delivered {
+    version: Option<i64>,
+    outcome: Option<DeployOutcome>,
+    decision: dashboard_core::AuthzDecision,
+}
+
+/// Authorize, record a new immutable version and deliver it. `None` when the API does not exist.
 ///
-/// The store mutex is held only around the database work — never across the delivery, which may
-/// be a network call to the gateway admin API. That is what lets a deploy of many APIs run
-/// without blocking every other page.
+/// Order matters and is the point of the function: **authorize first, record second, deliver
+/// third**. A refusal never creates a version and never touches the target. The store mutex is
+/// held only around database work — never across the delivery, which may be a network call.
 fn deliver(
     st: &Arc<AppState>,
     api_id: &str,
     doc: serde_json::Value,
     reason: &str,
     actor: &str,
-) -> Result<Option<(i64, DeployOutcome)>, AppError> {
-    let (tenant, version, text) = {
+    action: &str,
+) -> Result<Option<Delivered>, AppError> {
+    let (api, tenant, version, text, sha) = {
         let store = st.store.lock().unwrap();
         let Some(api) = store.get(api_id)? else {
             return Ok(None);
         };
-        let tenant = api.tenant.clone();
         let version = store.next_version(api_id)?;
         let text = stamp_release(doc, version, reason);
         let sha = sha256_hex(&text);
+        let tenant = api.tenant.clone();
+        (api, tenant, version, text, sha)
+    };
+
+    // Cedar decides. The same shared policy set the gateway uses, compiled in.
+    let actor_ctx = authz_actor(st);
+    let mode = authz_mode(st);
+    let tenant_ref = dashboard_core::authz::TenantRef::active(&tenant);
+    let api_ref = dashboard_core::authz::ApiRef {
+        id: api.id.clone(),
+        tenant: tenant.clone(),
+        status: api.status.as_str().to_string(),
+        base_path: api.base_path.clone(),
+        upstream: api.upstream.clone(),
+        routes: api.routes.len(),
+    };
+    let release_ref = dashboard_core::authz::ReleaseRef {
+        api_id: api.id.clone(),
+        tenant: tenant.clone(),
+        version,
+        sha256: sha.clone(),
+        reason: reason.to_string(),
+    };
+    let ctx = dashboard_core::authz::DeployContext::staging(actor_ctx.mfa, reason);
+    let decision = if action == "rollback" {
+        dashboard_core::authz::rollback(&actor_ctx, &tenant_ref, &api_ref, &tenant, &release_ref, &ctx)
+    } else {
+        dashboard_core::authz::deploy(&actor_ctx, &tenant_ref, &api_ref, &tenant, &release_ref, &ctx)
+    };
+    {
+        let store = st.store.lock().unwrap();
+        let now = dashboard_core::now_rfc3339();
+        store.audit(
+            &now,
+            actor,
+            "authz",
+            api_id,
+            &format!("{} mode={}", decision.audit(), mode.as_str()),
+        )?;
+    }
+    if !decision.is_allow() && mode == dashboard_core::AuthzMode::Enforce {
+        return Ok(Some(Delivered {
+            version: None,
+            outcome: None,
+            decision,
+        }));
+    }
+
+    {
+        let store = st.store.lock().unwrap();
         let now = dashboard_core::now_rfc3339();
         store.record_version(&tenant, api_id, &text, &sha, reason, actor, &now)?;
         store.audit(
@@ -1624,8 +1762,7 @@ fn deliver(
             api_id,
             &format!("v{version} {tenant} — {reason}"),
         )?;
-        (tenant, version, text)
-    };
+    }
     let requested_at = dashboard_core::now_rfc3339();
     let outcome = st.target.deploy(&tenant, api_id, version, reason, &text);
     let finished_at = dashboard_core::now_rfc3339();
@@ -1657,7 +1794,25 @@ fn deliver(
             &format!("v{version} to {} — {}", st.target.describe(), outcome.detail),
         )?;
     }
-    Ok(Some((version, outcome)))
+    Ok(Some(Delivered {
+        version: Some(version),
+        outcome: Some(outcome),
+        decision,
+    }))
+}
+
+/// 403 with the Cedar decision on the page.
+fn forbidden(title: &str, decision: &dashboard_core::AuthzDecision, back: &str) -> Response {
+    let body = html! {
+        h1 { (title) }
+        div .error {
+            p { (decision.detail.clone()) }
+            p .mono { (decision.audit()) }
+        }
+        p .hint { "The shared Cedar policy set decided this. See /authz for the mode, the actor and the policies loaded." }
+        p { a .btn href=(back) { "Back" } }
+    };
+    (StatusCode::FORBIDDEN, Html(page(title, body))).into_response()
 }
 
 #[derive(Deserialize)]
@@ -1682,13 +1837,18 @@ async fn deploy_api(
             None => return Ok(not_found(&format!("no API with id '{id}'"))),
         }
     };
-    match deliver(&st, &id, doc, &reason, "dashboard")? {
+    match deliver(&st, &id, doc, &reason, "dashboard", "deploy")? {
         None => Ok(not_found(&format!("no API with id '{id}'"))),
-        Some((v, out)) => Ok(Redirect::to(&format!(
-            "/apis/{id}?deployed={v}&ok={}",
-            if out.ok { 1 } else { 0 }
-        ))
-        .into_response()),
+        Some(d) if d.version.is_none() => Ok(forbidden("Deployment denied", &d.decision, &back)),
+        Some(d) => {
+            let v = d.version.unwrap_or_default();
+            let ok = d.outcome.map(|o| o.ok).unwrap_or(false);
+            Ok(Redirect::to(&format!(
+                "/apis/{id}?deployed={v}&ok={}",
+                if ok { 1 } else { 0 }
+            ))
+            .into_response())
+        }
     }
 }
 
@@ -1723,13 +1883,18 @@ async fn rollback_api(
     let doc: serde_json::Value =
         serde_json::from_str(&old.doc_json).unwrap_or_else(|_| serde_json::json!({}));
     let why = format!("rollback to v{}: {}", form.version, reason);
-    match deliver(&st, &id, doc, &why, "dashboard")? {
+    match deliver(&st, &id, doc, &why, "dashboard", "rollback")? {
         None => Ok(not_found(&format!("no API with id '{id}'"))),
-        Some((v, out)) => Ok(Redirect::to(&format!(
-            "/apis/{id}?deployed={v}&ok={}",
-            if out.ok { 1 } else { 0 }
-        ))
-        .into_response()),
+        Some(d) if d.version.is_none() => Ok(forbidden("Rollback denied", &d.decision, &back)),
+        Some(d) => {
+            let v = d.version.unwrap_or_default();
+            let ok = d.outcome.map(|o| o.ok).unwrap_or(false);
+            Ok(Redirect::to(&format!(
+                "/apis/{id}?deployed={v}&ok={}",
+                if ok { 1 } else { 0 }
+            ))
+            .into_response())
+        }
     }
 }
 
@@ -1772,8 +1937,11 @@ async fn deploy_all(
             store.get(id)?.map(|a| export_document(&a))
         };
         let Some(doc) = doc else { continue };
-        if let Some((v, out)) = deliver(&st, id, doc, &reason, "dashboard")? {
-            rows.push((tenant.clone(), id.clone(), v, out.ok, out.detail));
+        if let Some(d) = deliver(&st, id, doc, &reason, "dashboard", "deploy")? {
+            match (d.version, d.outcome) {
+                (Some(v), Some(out)) => rows.push((tenant.clone(), id.clone(), v, out.ok, out.detail)),
+                _ => rows.push((tenant.clone(), id.clone(), 0, false, d.decision.audit())),
+            }
         }
     }
     let ok = rows.iter().filter(|r| r.3).count();
@@ -2045,6 +2213,193 @@ async fn deployments_page(
         }
     };
     Ok(Html(page("Deployments", body)))
+}
+
+// ------------------------------------------------------------- authority ----
+
+async fn authz_page(State(st): State<Arc<AppState>>) -> Result<Html<String>, AppError> {
+    let actor = authz_actor(&st);
+    let mode = authz_mode(&st);
+    let (apis, roles_setting, mfa_setting) = {
+        let store = st.store.lock().unwrap();
+        (
+            store.list()?,
+            store
+                .get_setting("authz.roles")?
+                .unwrap_or_else(|| "admin".to_string()),
+            store
+                .get_setting("authz.mfa")?
+                .unwrap_or_else(|| "true".to_string()),
+        )
+    };
+    let policies = dashboard_core::authz::policy_ids();
+
+    // A sample of decisions against the first API, so the dual-run has something to read.
+    let sample_api = apis
+        .first()
+        .and_then(|a| st.store.lock().unwrap().get(&a.id).ok().flatten());
+    let mut samples: Vec<(String, dashboard_core::AuthzDecision)> = Vec::new();
+    if let Some(api) = &sample_api {
+        let t = dashboard_core::authz::TenantRef::active(&api.tenant);
+        let a = api_ref_of(api);
+        let rel = dashboard_core::authz::ReleaseRef {
+            api_id: api.id.clone(),
+            tenant: api.tenant.clone(),
+            version: 0,
+            sha256: String::new(),
+            reason: "sample".to_string(),
+        };
+        let ok_ctx = dashboard_core::authz::DeployContext::staging(actor.mfa, "sample reason");
+        samples.push((
+            "the configured actor, MFA on, a reason given".to_string(),
+            dashboard_core::authz::deploy(&actor, &t, &a, &api.tenant, &rel, &ok_ctx),
+        ));
+        samples.push((
+            "the same actor without MFA".to_string(),
+            dashboard_core::authz::deploy(
+                &dashboard_core::authz::Actor::console("admin", false),
+                &t,
+                &a,
+                &api.tenant,
+                &rel,
+                &dashboard_core::authz::DeployContext::staging(false, "sample reason"),
+            ),
+        ));
+        samples.push((
+            "a viewer attempted a deploy".to_string(),
+            dashboard_core::authz::deploy(
+                &dashboard_core::authz::Actor::console("viewer", true),
+                &t,
+                &a,
+                &api.tenant,
+                &rel,
+                &ok_ctx,
+            ),
+        ));
+        samples.push((
+            "the configured actor with no reason".to_string(),
+            dashboard_core::authz::deploy(
+                &actor,
+                &t,
+                &a,
+                &api.tenant,
+                &rel,
+                &dashboard_core::authz::DeployContext::staging(actor.mfa, ""),
+            ),
+        ));
+        samples.push((
+            "the same actor in another tenant".to_string(),
+            dashboard_core::authz::deploy(&actor, &t, &a, "some-other-tenant", &rel, &ok_ctx),
+        ));
+    }
+
+    let body = html! {
+        div .row {
+            div {
+                h1 { "Authorization" }
+                p .lede {
+                    "The shared Cedar policy set ("
+                    span .mono { "ironstone-gateway-core/plans/authz/cedar/gateway.cedar" }
+                    ") compiled into the dashboard, and evaluated on every deploy, rollback, signed export and PQ rotation."
+                }
+            }
+        }
+        div .panel {
+            h2 { "Mode" }
+            p {
+                "Mode is " span .mono { (mode.as_str()) } ". In " span .mono { "would_deny" }
+                " the decision is made and recorded and the change still happens; in "
+                span .mono { "enforce" } " a non-allow is refused with 403."
+            }
+            @if mode == dashboard_core::AuthzMode::WouldDeny {
+                p .warn { "Dual-run: decisions are being recorded, not enforced. Read the audit lines, seed the tuples and roles, then switch to enforce." }
+            } @else {
+                p .good { "Enforcing: a non-allow is refused." }
+            }
+            form class="inline" method="post" action="/authz/settings" {
+                input type="hidden" name="mode" value=(if mode == dashboard_core::AuthzMode::WouldDeny { "enforce" } else { "would_deny" });
+                button .btn type="submit" {
+                    @if mode == dashboard_core::AuthzMode::WouldDeny { "Switch to enforce" } @else { "Switch to would_deny" }
+                }
+            }
+        }
+        div .panel {
+            h2 { "Actor" }
+            p {
+                "Acting as " span .mono { (actor.name) } " with roles " span .mono { (actor.roles.join(",")) }
+                " and MFA " span .mono { (if actor.mfa { "on" } else { "off" }) }
+                ". There is no console sign-in yet, so these come from settings."
+            }
+            form class="inline" method="post" action="/authz/settings" {
+                label .num { "roles " input type="text" name="roles" value=(roles_setting); }
+                label .num { "mfa " input type="text" name="mfa" value=(mfa_setting); }
+                button .btn type="submit" { "Save actor" }
+            }
+        }
+        div .panel {
+            h2 { "Sample decisions" }
+            @if samples.is_empty() {
+                p .empty { "Import an API to see sample decisions." }
+            } @else {
+                table {
+                    thead { tr { th { "Request" } th { "Decision" } th { "Policies" } th { "Detail" } } }
+                    tbody {
+                        @for (label, d) in &samples {
+                            tr {
+                                td { (label) }
+                                td {
+                                    @if d.is_allow() {
+                                        span .badge.published { "allow" }
+                                    } @else {
+                                        span .badge.draft { (d.outcome_str()) }
+                                    }
+                                }
+                                td .mono { (d.policy_ids.join(", ")) }
+                                td .mono { (d.detail.clone()) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        div .panel {
+            h2 { "Policies loaded (" (policies.len()) ")" }
+            p .mono { (policies.join("  ")) }
+            p .hint { "Read from the compiled policy set, so this is what the engine actually evaluates — not a document." }
+        }
+    };
+    Ok(Html(page("Authorization", body)))
+}
+
+#[derive(Deserialize)]
+struct AuthzSettingsForm {
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    roles: Option<String>,
+    #[serde(default)]
+    mfa: Option<String>,
+}
+
+async fn authz_settings(
+    State(st): State<Arc<AppState>>,
+    Form(form): Form<AuthzSettingsForm>,
+) -> Result<Response, AppError> {
+    let now = dashboard_core::now_rfc3339();
+    let mut store = st.store.lock().unwrap();
+    if let Some(mode) = form.mode.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        store.set_setting("authz.mode", mode)?;
+        store.audit(&now, "dashboard", "authz.mode", "authz.mode", mode)?;
+    }
+    if let Some(roles) = form.roles.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+        store.set_setting("authz.roles", roles)?;
+        store.audit(&now, "dashboard", "authz.roles", "authz.roles", roles)?;
+    }
+    if let Some(mfa) = form.mfa.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        store.set_setting("authz.mfa", mfa)?;
+        store.audit(&now, "dashboard", "authz.mfa", "authz.mfa", mfa)?;
+    }
+    Ok(Redirect::to("/authz").into_response())
 }
 
 /// Bind and serve. `artifacts` is unused today; kept in the signature so `serve()` matches the

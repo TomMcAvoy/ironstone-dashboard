@@ -1,0 +1,175 @@
+// Ironstone Gateway — Cedar schema (attributes and conditions).
+//
+// What belongs here: everything a relationship cannot answer.
+//   * tenant status (multi-tenant/src/tenant.rs: Active | Suspended | Onboarding | Disabled)
+//   * plan tier and quotas (PlanTier, QuotaConfig) and feature flags (FeatureFlags)
+//   * MFA, key scopes, key expiry, reason-for-deployment, change window, approval
+//   * the route's own policies: pq_required, validate_request, mock
+//
+// Who is related to what (owner, admin, editor, member) is OpenFGA's job — see
+// ../openfga/model.fga. A request is allowed only if BOTH answer yes; the
+// gateway runs them as two journey blocks (`authz.openfga`, `authz.cedar`,
+// gateway-engine/src/authz.rs) and treats Deny and Error alike: denial.
+
+namespace Ironstone {
+
+  entity Tenant {
+    tenant: String,          // its own slug, so the cross-tenant rule reads the same everywhere
+    status: String,          // Active | Suspended | Onboarding | Disabled
+    plan: String,            // Free | Starter | Business | Enterprise | Custom
+    maxRoutes: Long,
+    rateLimitRps: Long,
+  };
+
+  entity Api in [Tenant] {
+    tenant: String,
+    status: String,          // draft | published
+    basePath: String,
+    upstream: String,
+    routes: Long,
+  };
+
+  entity Route in [Api] {
+    tenant: String,
+    method: String,
+    path: String,
+    pqRequired: Bool,
+    validated: Bool,
+    authRequired: Bool,
+  };
+
+  entity Consumer in [Tenant] {
+    tenant: String,
+    revoked: Bool,
+    subscribed: Bool,
+  };
+
+  // An immutable version of an API's provisioning document.
+  entity Release in [Api] {
+    tenant: String,
+    version: Long,
+    sha256: String,
+    reason: String,
+  };
+
+  entity Deployment in [Release] {
+    tenant: String,
+    ok: Bool,
+    target: String,
+  };
+
+  entity AdminUser {
+    tenant: String,
+    roles: Set<String>,      // platform-admin | admin | editor | viewer | auditor
+    mfaEnabled: Bool,
+    active: Bool,
+  };
+
+  entity ApiKey {
+    tenant: String,
+    scopes: Set<String>,     // admin:* | admin:read | deploy | read
+    expired: Bool,
+    active: Bool,
+  };
+
+  // A principal who authenticated to the gateway (OIDC / SAML / WS-Fed).
+  entity Principal {
+    tenant: String,
+    amr: Set<String>,        // pwd | totp | webauthn | saml
+    authenticated: Bool,
+  };
+
+  action read appliesTo {
+    principal: [AdminUser, ApiKey],
+    resource: [Api, Route, Consumer, Release, Deployment, Tenant],
+    context: { tenant: String, tenantStatus: String, mfa: Bool }
+  };
+
+  action edit appliesTo {
+    principal: [AdminUser],
+    resource: [Api, Route, Consumer],
+    context: { tenant: String, tenantStatus: String, mfa: Bool }
+  };
+
+  action importSpec appliesTo {
+    principal: [AdminUser],
+    resource: [Tenant],
+    context: { tenant: String, tenantStatus: String, mfa: Bool, specSha256: String }
+  };
+
+  action publish appliesTo {
+    principal: [AdminUser],
+    resource: [Api],
+    context: { tenant: String, tenantStatus: String, mfa: Bool }
+  };
+
+  action deploy appliesTo {
+    principal: [AdminUser, ApiKey],
+    resource: [Release],
+    context: {
+      tenant: String,
+      tenantStatus: String,
+      mfa: Bool,
+      reason: String,
+      environment: String,   // dev | staging | prod
+      approved: Bool,
+      inChangeWindow: Bool
+    }
+  };
+
+  action rollback appliesTo {
+    principal: [AdminUser],
+    resource: [Release],
+    context: {
+      tenant: String,
+      tenantStatus: String,
+      mfa: Bool,
+      reason: String,
+      environment: String
+    }
+  };
+
+  action rotateKey appliesTo {
+    principal: [AdminUser],
+    resource: [Tenant],
+    context: { tenant: String, tenantStatus: String, mfa: Bool, holdsSeed: Bool }
+  };
+
+  action exportSigned appliesTo {
+    principal: [AdminUser],
+    resource: [Api],
+    context: { tenant: String, tenantStatus: String, mfa: Bool }
+  };
+
+  action readAudit appliesTo {
+    principal: [AdminUser, ApiKey],
+    resource: [Deployment, Tenant],
+    context: { tenant: String, tenantStatus: String, mfa: Bool }
+  };
+
+  action manageTenant appliesTo {
+    principal: [AdminUser],
+    resource: [Tenant],
+    context: { tenant: String, tenantStatus: String, mfa: Bool, breakGlass: Bool, ticket: String }
+  };
+
+  action manageIdentity appliesTo {
+    principal: [AdminUser],
+    resource: [Tenant],
+    context: { tenant: String, tenantStatus: String, mfa: Bool, objectKind: String }
+  };
+
+  // The gateway's own request path: a consumer calling a route.
+  action callApi appliesTo {
+    principal: [Principal],
+    resource: [Route],
+    context: {
+      tenant: String,
+      tenantStatus: String,
+      consumerKeyValid: Bool,
+      subscribed: Bool,
+      pqEnvelope: Bool,
+      rateWithinLimit: Bool
+    }
+  };
+}

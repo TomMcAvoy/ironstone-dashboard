@@ -1,0 +1,150 @@
+model
+  schema 1.1
+
+// ---------------------------------------------------------------------------
+// Ironstone Gateway — OpenFGA authorization model (relationships).
+//
+// What belongs here: **who is related to what**. Ownership, membership, teams,
+// delegation, "this admin may edit that API", "this consumer may call that
+// route". Relationship answers come from tuples, not from a role string.
+//
+// What does NOT belong here: conditions. "Only if MFA is on", "only in the
+// change window", "only when the tenant is active", "only if the request
+// carries a PQ envelope" are Cedar's job — see ../cedar/gateway.cedar.
+//
+// The gateway evaluates this with the `authz.openfga` journey block
+// (gateway-engine/src/authz.rs): a Check against /stores/{store}/check with a
+// `tuple_key` of (user, relation, object). A non-answer is a denial.
+// ---------------------------------------------------------------------------
+
+type user
+
+type team
+  relations
+    define member: [user]
+
+// A tenant is the hard boundary. Everything else hangs off one.
+type tenant
+  relations
+    define owner: [user, team#member]
+    define admin: [user, team#member] or owner
+    define auditor: [user, team#member] or owner
+    define member: [user, team#member] or admin
+    define platform_admin: [user] or owner
+
+// ---------------------------------------------------------------------------
+// Gateway: APIs, routes, consumers, redirects
+// ---------------------------------------------------------------------------
+
+// The dashboard's API (the unit an OpenAPI spec is imported into).
+type api
+  relations
+    define tenant: [tenant]
+    define viewer: [user, team#member] or tenant->member
+    define editor: [user, team#member] or tenant->admin
+    define publisher: [user, team#member] or tenant->admin
+    define deployer: [user, team#member] or tenant->admin
+
+// A gateway route inside an API: METHOD:path.
+type route
+  relations
+    define api: [api]
+    define viewer: [user, team#member] or api->viewer
+    define editor: [user, team#member] or api->editor
+
+// An API consumer and its key.
+type consumer
+  relations
+    define tenant: [tenant]
+    define owner: [user, team#member] or tenant->admin
+    define viewer: [user, team#member] or owner
+
+// An immutable version of an API's provisioning document.
+type release
+  relations
+    define api: [api]
+    define viewer: [user, team#member] or api->viewer
+    define deployer: [user, team#member] or api->deployer
+
+// One delivery attempt of a release to the gateway.
+type deployment
+  relations
+    define release: [release]
+    define viewer: [user, team#member] or release->viewer
+
+// ---------------------------------------------------------------------------
+// Identity objects managed through the admin API
+// (`admin/src/api/identity.rs`, `gateway.rs`, `config.rs`)
+// ---------------------------------------------------------------------------
+
+type oidc_client
+  relations
+    define tenant: [tenant]
+    define viewer: [user, team#member] or tenant->member
+    define editor: [user, team#member] or tenant->admin
+
+type saml_sp
+  relations
+    define tenant: [tenant]
+    define viewer: [user, team#member] or tenant->member
+    define editor: [user, team#member] or tenant->admin
+
+type saml_idp
+  relations
+    define tenant: [tenant]
+    define viewer: [user, team#member] or tenant->member
+    define editor: [user, team#member] or tenant->admin
+
+type bridge_route
+  relations
+    define tenant: [tenant]
+    define viewer: [user, team#member] or tenant->member
+    define editor: [user, team#member] or tenant->admin
+
+type attribute_map
+  relations
+    define tenant: [tenant]
+    define viewer: [user, team#member] or tenant->member
+    define editor: [user, team#member] or tenant->admin
+
+type upstream
+  relations
+    define tenant: [tenant]
+    define viewer: [user, team#member] or tenant->member
+    define editor: [user, team#member] or tenant->admin
+
+type certificate
+  relations
+    define tenant: [tenant]
+    define viewer: [user, team#member] or tenant->member
+    define editor: [user, team#member] or tenant->admin
+
+// An admin API key with scopes — scopes are Cedar's condition, the key's
+// ownership of a tenant is the relationship.
+type admin_key
+  relations
+    define tenant: [tenant]
+    define owner: [user] or tenant->admin
+    define viewer: [user, team#member] or owner
+
+// The audit record of one change. Relational part: who may read it.
+type audit_record
+  relations
+    define tenant: [tenant]
+    define reader: [user, team#member] or tenant->auditor or tenant->admin
+
+// ---------------------------------------------------------------------------
+// Runtime: end users authenticating through the gateway, not console users.
+// Kept separate on purpose: an SSO subject has no relationship to the console.
+// ---------------------------------------------------------------------------
+
+type principal
+  relations
+    define tenant: [tenant]
+
+// A membership of a principal in a group, for downstream authorization in the
+// gateway's journeys (e.g. "this clinician may call the records API").
+type group
+  relations
+    define tenant: [tenant]
+    define member: [principal, user, team#member] or tenant->member

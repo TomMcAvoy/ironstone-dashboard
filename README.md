@@ -17,7 +17,7 @@ Port **8096** sits in the project dev-server range (8081–8099); 8080 belongs t
 gateway on the shared host and 8095 to the `scottish-mathematics` site.
 
 ```sh
-cargo test --workspace     # 46 tests
+cargo test --workspace     # 60 tests
 ```
 
 ```sh
@@ -93,16 +93,24 @@ The short version:
   recorded, only the readout is thin), RBAC/SSO login on the dashboard itself, environments and
   promote, GraphQL/asyncAPI, subscription-level plans and tiers, cache TTL and
   circuit-breaker/timeout configuration, alerting, and the designer canvas.
-- **Authorization model** — the gateway's verbs and the dashboard's release path are mapped to
-  an OpenFGA model and a Cedar policy set in
-  [`ironstone-gateway-core/plans/authz`](../../ironstone-gateway-core/plans/authz/README.md);
-  neither engine is called by this console yet.
+- **Authorization (Cedar)** — the shared policy set
+  ([`ironstone-gateway-core/plans/authz/cedar/gateway.cedar`](../../ironstone-gateway-core/plans/authz/cedar/gateway.cedar),
+  copied to `policies/cedar/`) is compiled into the binary and evaluated on every **deploy**,
+  **rollback**, **signed export** and **PQ rotation** *before* anything is recorded or written.
+  `ALLOW` is the only allow; a `DENY` or an error is a refusal. `/authz` shows the mode, the
+  actor, the 27 policies actually loaded and five sample decisions; the audit line carries
+  `authz.decision=deny policy=forbid-deploy-without-reason`. The mode starts at
+  **`would_deny`** (decide and record, the dual-run) and `enforce` refuses with 403.
 
 ## Honest limits
 
 - **No authentication on the dashboard yet.** It binds to loopback and records the actor as
-  `dashboard`. The estate's identity gateway (OIDC/OIDC + IAP) is where the sign-in belongs;
-  until that is wired, do not expose it beyond `127.0.0.1`.
+  `dashboard`, with roles and MFA from the `authz.roles` / `authz.mfa` settings — so the
+  authorization decision is real, but the identity behind it is not. The estate's identity
+  gateway is where the sign-in belongs; until that is wired, do not expose it beyond
+  `127.0.0.1`. The OpenFGA relationship half is written (the model is in
+  [`ironstone-gateway-core/plans/authz/openfga`](../../ironstone-gateway-core/plans/authz/openfga/model.fga))
+  but no tuple store is called by this console yet.
 - **Keys are pilot-grade.** `new_api_key()` mixes the clock and a counter; the gateway's own
   key store is where production keys are minted.
 - **The playground simulates; it does not proxy.** It evaluates the route table and policies

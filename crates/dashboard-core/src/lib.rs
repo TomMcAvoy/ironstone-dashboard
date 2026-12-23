@@ -15,6 +15,7 @@
 //!   answerable without a second copy.
 //! * No Node, no npm, no TypeScript anywhere. The HTML is rendered by the Rust server.
 
+pub mod authz;
 pub mod model;
 pub mod openapi;
 pub mod otel;
@@ -24,6 +25,7 @@ pub mod portal;
 pub mod release;
 pub mod store;
 
+pub use authz::{Decision as AuthzDecision, Mode as AuthzMode, Outcome as AuthzOutcome};
 pub use model::{Api, AuditEvent, Consumer, Method, Mock, Param, ParamLocation, Policies, Preset, Quota, RateLimit, Route, Status};
 pub use openapi::{export_document, export_yaml, import_document, check_api, route_matches, ImportError, ImportOutcome, ImportReport};
 pub use playground::{simulate, simulate_with, SimResult};
