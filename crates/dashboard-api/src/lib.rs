@@ -1942,6 +1942,32 @@ const APP_JS: &str = r#"(function () {
     }, false);
   }
 
+  // Menus close on an outside click and on Escape, whether or not motion is reduced.
+  function setupMenus() {
+    var menus = document.querySelectorAll('details.navmenu, details.id-help');
+    document.addEventListener('click', function (event) {
+      for (var i = 0; i < menus.length; i++) {
+        if (menus[i].open && !menus[i].contains(event.target)) {
+          menus[i].open = false;
+        }
+      }
+    });
+    document.addEventListener('keydown', function (event) {
+      if (event.key !== 'Escape') {
+        return;
+      }
+      for (var i = 0; i < menus.length; i++) {
+        if (menus[i].open) {
+          var summary = menus[i].querySelector('summary');
+          menus[i].open = false;
+          if (summary) {
+            summary.focus();
+          }
+        }
+      }
+    });
+  }
+
   if (reduce) {
     revealAll();
   } else {
@@ -1951,6 +1977,7 @@ const APP_JS: &str = r#"(function () {
   }
   setupPanes();
   setupSubmit();
+  setupMenus();
 
   window.addEventListener('pageshow', function (event) {
     if (event.persisted) {
@@ -2122,6 +2149,8 @@ a:focus-visible,.btn:focus-visible,.tab:focus-visible,.id-rail-item:focus-visibl
 @keyframes id-enter{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
 @keyframes id-fade-y{0%,85%{opacity:1}100%{opacity:0}}
 main{animation:id-enter .22s ease-out}
+/* An error or a refusal must paint at once: the 220 ms rise is for pages that succeeded. */
+main:has(.banner.err),main:has(.error){animation:none}
 main.id-leaving{opacity:0;transform:translateY(-4px);transition:opacity .12s ease-in,transform .12s ease-in;pointer-events:none}
 .id-js [data-reveal]{opacity:0;transform:translateY(6px);transition:opacity .24s ease-out,transform .24s ease-out,background-size .18s ease-out,border-color .18s ease-out,color .16s ease-out;transition-delay:calc(var(--i,0)*40ms),calc(var(--i,0)*40ms),0s,0s,0s}
 .id-js [data-reveal].id-in{opacity:1;transform:none;transition-delay:0s}
@@ -2146,6 +2175,8 @@ form input:user-invalid,form select:user-invalid,form textarea:user-invalid{bord
 .btn.id-busy,form button.id-busy{opacity:.75;cursor:progress}
 .id-pane{position:relative}
 .id-pane::before,.id-pane::after{content:"";position:absolute;pointer-events:none;opacity:0;transition:opacity .15s ease-out;z-index:3}
+/* Identifiers are copied whole: an id column never breaks mid-token (the pane scrolls instead). */
+.id-table td.id-id,.id-table th.id-id{white-space:nowrap}
 .id-pane::after{left:0;right:0;bottom:0;height:14px;background:linear-gradient(to bottom,rgba(255,255,255,0),var(--bg))}
 .id-pane::before{top:0;bottom:0;right:0;width:14px;background:linear-gradient(to left,var(--bg),rgba(255,255,255,0))}
 .id-pane.id-more-y:not(.id-end-y)::after{opacity:1}
@@ -2164,7 +2195,12 @@ form input:user-invalid,form select:user-invalid,form textarea:user-invalid{bord
 @supports (animation-timeline: scroll()){
 .id-tablewrap,.id-graphscroll,.id-scrollbox{scroll-timeline-name:--id-y;scroll-timeline-axis:block}
 .id-pane{timeline-scope:--id-y}
-.id-pane.id-more-y:not(.id-end-y)::after{animation:id-fade-y linear both;animation-timeline:--id-y}
+/* CSS-first: the edge fade is driven by the pane's own scroll timeline, so it is right even when
+   the script never runs. A pane that does not scroll has an inactive timeline and stays unfaded;
+   the script still adds id-more-y / id-end-y as the fallback for browsers without timelines. */
+.id-pane::after{animation:id-fade-y linear both;animation-timeline:--id-y}
+.id-pane.id-more-y:not(.id-end-y)::after{animation:none;opacity:1}
+.id-pane.id-end-y::after{animation:none;opacity:0}
 }
 @media(max-width:1240px){.navmenu{margin-left:0}}
 @media(max-width:760px){.navmenu-panel{position:static;max-width:none;min-width:0;box-shadow:none;border:0;padding:.2rem 0 .2rem .6rem}}
