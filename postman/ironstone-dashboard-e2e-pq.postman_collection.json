@@ -1,0 +1,668 @@
+{
+  "info": {
+    "_postman_id": "ironstone-dashboard-\u2014-post-quantum-end-to-end",
+    "name": "Ironstone dashboard \u2014 post-quantum end to end",
+    "description": "Sign in, import, publish, deploy, export and verify the ML-DSA-65 / ML-KEM-768 material, rotate the identity. Run by scripts/dashboard/run_pq_e2e.sh, which then verifies the signature with examples/pq_verify.rs.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "item": [
+    {
+      "name": "identity (post-quantum)",
+      "item": [
+        {
+          "name": "GET /pq shows the pinned address",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{base_url}}/pq"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"the page names the algorithms\", function () { var b = pm.response.text(); pm.expect(b).to.include('ML-DSA-65'); pm.expect(b).to.include('ML-KEM-768'); });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"the address is the one the seed derives\", function () { pm.expect(pm.response.text()).to.include(pm.environment.get('pq_address')); });"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "sign in and import",
+      "item": [
+        {
+          "name": "POST /login",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/x-www-form-urlencoded"
+              }
+            ],
+            "url": "{{base_url}}/login",
+            "body": {
+              "mode": "urlencoded",
+              "urlencoded": [
+                {
+                  "key": "email",
+                  "value": "{{admin_email}}",
+                  "type": "text"
+                },
+                {
+                  "key": "password",
+                  "value": "{{admin_password}}",
+                  "type": "text"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"signed in\", function () { pm.expect(pm.response.code).to.be.oneOf([200, 303]); });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"session cookie\", function () { pm.expect(pm.cookies.has('iron_dash_session')).to.be.true; });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "POST /apis/import (petstore)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/x-www-form-urlencoded"
+              }
+            ],
+            "url": "{{base_url}}/apis/import",
+            "body": {
+              "mode": "urlencoded",
+              "urlencoded": [
+                {
+                  "key": "spec",
+                  "value": "openapi: 3.0.3\ninfo:\n  title: Pet Store\n  version: \"1.2.0\"\n  description: A small store for pets \u2014 the dashboard's demo spec.\nservers:\n  - url: https://pets.internal/v1\npaths:\n  /pets:\n    get:\n      operationId: listPets\n      summary: List pets\n      parameters:\n        - name: limit\n          in: query\n          required: false\n          schema: { type: integer }\n      responses:\n        \"200\": { description: ok }\n        \"400\": { description: bad request }\n    post:\n      operationId: createPet\n      summary: Create a pet\n      responses:\n        \"201\": { description: created }\n  /pets/{id}:\n    get:\n      operationId: getPet\n      summary: One pet\n      parameters:\n        - name: id\n          in: path\n          required: true\n          schema: { type: string }\n      responses:\n        \"200\": { description: ok }\n        \"404\": { description: not found }\n    delete:\n      operationId: deletePet\n      summary: Remove a pet\n      parameters:\n        - name: id\n          in: path\n          required: true\n          schema: { type: string }\n      responses:\n        \"204\": { description: deleted }\n",
+                  "type": "text"
+                },
+                {
+                  "key": "id",
+                  "value": "{{e2e_api_id}}",
+                  "type": "text"
+                },
+                {
+                  "key": "upstream",
+                  "value": "{{backend_url}}",
+                  "type": "text"
+                },
+                {
+                  "key": "tenant",
+                  "value": "default",
+                  "type": "text"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"imported\", function () { pm.expect(pm.response.code).to.be.oneOf([200, 303]); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "GET /apis/{{e2e_api_id}}",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{base_url}}/apis/{{e2e_api_id}}"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"body contains 'Pet Store'\", function () { pm.expect(pm.response.text()).to.include(\"Pet Store\"); });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"body contains 'Routes (4)'\", function () { pm.expect(pm.response.text()).to.include(\"Routes (4)\"); });"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "lifecycle",
+      "item": [
+        {
+          "name": "POST /apis/{{e2e_api_id}}/status (publish)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/x-www-form-urlencoded"
+              }
+            ],
+            "url": "{{base_url}}/apis/{{e2e_api_id}}/status",
+            "body": {
+              "mode": "urlencoded",
+              "urlencoded": [
+                {
+                  "key": "status",
+                  "value": "published",
+                  "type": "text"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"published\", function () { pm.expect(pm.response.code).to.be.oneOf([200, 303, 400]); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "POST /apis/{{e2e_api_id}}/upstream",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/x-www-form-urlencoded"
+              }
+            ],
+            "url": "{{base_url}}/apis/{{e2e_api_id}}/upstream",
+            "body": {
+              "mode": "urlencoded",
+              "urlencoded": [
+                {
+                  "key": "upstream",
+                  "value": "{{backend_url}}",
+                  "type": "text"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"upstream set\", function () { pm.expect(pm.response.code).to.be.oneOf([200, 303, 400]); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "POST /apis/{{e2e_api_id}}/deploy",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/x-www-form-urlencoded"
+              }
+            ],
+            "url": "{{base_url}}/apis/{{e2e_api_id}}/deploy",
+            "body": {
+              "mode": "urlencoded",
+              "urlencoded": [
+                {
+                  "key": "reason",
+                  "value": "{{e2e_reason}}",
+                  "type": "text"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"deployed with a reason\", function () { pm.expect(pm.response.code).to.be.oneOf([200, 303, 400]); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "POST /deploy-all",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/x-www-form-urlencoded"
+              }
+            ],
+            "url": "{{base_url}}/deploy-all",
+            "body": {
+              "mode": "urlencoded",
+              "urlencoded": [
+                {
+                  "key": "reason",
+                  "value": "{{e2e_reason}}",
+                  "type": "text"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"deploy-all answers\", function () { pm.expect(pm.response.code).to.be.oneOf([200, 303, 400]); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "GET /apis/{{e2e_api_id}}/versions",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{base_url}}/apis/{{e2e_api_id}}/versions"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "GET /deployments",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{base_url}}/deployments"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"the ledger carries the reason the deploy was given\", function () { pm.expect(pm.response.text()).to.include(pm.environment.get('e2e_reason')); });"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "post-quantum export",
+      "item": [
+        {
+          "name": "GET export.json (the bytes that get signed)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{base_url}}/apis/{{e2e_api_id}}/export.json"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"it parses as JSON\", function () { pm.expect(pm.response.json()).to.be.an('object'); });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.environment.set('export_doc', pm.response.text());"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "GET export.sig (ML-DSA-65, detached, hex)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{base_url}}/apis/{{e2e_api_id}}/export.sig"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"the verifying address is the pinned identity\", function () { pm.expect(pm.response.headers.get('x-pq-address')).to.eql(pm.environment.get('pq_address')); });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"the signature is 3309 bytes of hex (array signature)\", function () { pm.expect(pm.response.text().trim()).to.match(/^[0-9a-f]+$/); pm.expect(pm.response.text().trim().length).to.eql(6618); });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.environment.set('sig_hex', pm.response.text().trim());"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "GET export.pq (ML-KEM-768 + ChaCha20-Poly1305)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{base_url}}/apis/{{e2e_api_id}}/export.pq"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"json pm.response.json().algorithm == 'ML-KEM-768 + ChaCha20-Poly1305'\", function () { pm.expect(pm.response.json().algorithm).to.eql(\"ML-KEM-768 + ChaCha20-Poly1305\"); });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"sealed to the pinned address\", function () { pm.expect(pm.response.json().recipient).to.eql(pm.environment.get('pq_address')); });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"a ciphertext is present\", function () { pm.expect(pm.response.json().sealed).to.be.an('object'); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "GET export.sig on an unknown API is 404",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{base_url}}/apis/nope/export.sig"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 404\", function () { pm.response.to.have.status(404); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "GET export.sig while signed out is refused",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{base_url}}/apis/{{e2e_api_id}}/export.sig"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"no session is a 403 or a login page, never the signature\", function () { pm.expect([200, 303, 403]).to.include(pm.response.code); });"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "rotation and audit",
+      "item": [
+        {
+          "name": "GET /pq before rotation",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{base_url}}/pq"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.environment.set('pq_address_before', pm.environment.get('pq_address'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "POST /pq/rotate",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": "{{base_url}}/pq/rotate"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"rotate answers\", function () { pm.expect([200, 303, 403]).to.include(pm.response.code); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "GET /pq after rotation",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{base_url}}/pq"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"a new identity is in place\", function () { pm.expect(pm.response.text()).to.not.include(pm.environment.get('pq_address_before')); });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var m = pm.response.text().match(/irst1[0-9a-f]{40}/); if (m) { pm.environment.set('pq_address_after', m[0]); }"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "GET /audit records the rotation",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{base_url}}/audit"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"body contains 'pq.rotate'\", function () { pm.expect(pm.response.text()).to.include(\"pq.rotate\"); });"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

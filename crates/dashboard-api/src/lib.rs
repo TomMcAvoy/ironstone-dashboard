@@ -1003,9 +1003,19 @@ async fn export_json(
     Ok((
         StatusCode::OK,
         [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
-        serde_json::to_string_pretty(&doc).unwrap_or_default(),
+        String::from_utf8(export_bytes(&doc)).unwrap_or_default(),
     )
         .into_response())
+}
+
+/// The exact bytes of a provisioning document: what `/export.json` serves, what
+/// `/export.sig` signs and what `/export.pq` seals.
+///
+/// These three used to disagree — the JSON endpoint pretty-printed while the signature was taken
+/// over the compact form — so a consumer that verified the file it downloaded always failed. One
+/// function, one byte sequence.
+fn export_bytes(doc: &serde_json::Value) -> Vec<u8> {
+    serde_json::to_string_pretty(doc).unwrap_or_default().into_bytes()
 }
 
 async fn export_yaml_route(
@@ -1670,7 +1680,7 @@ async fn export_sig(
     }
     let pq = pq_of(&st)?;
     let doc = export_document(&api);
-    let bytes = serde_json::to_vec(&doc).unwrap_or_default();
+    let bytes = export_bytes(&doc);
     let sig = pq.sign(&bytes).map_err(|e| AppError(e.to_string()))?;
     let addr = pq.address().map_err(|e| AppError(e.to_string()))?;
     let ct = HeaderValue::from_static("text/plain; charset=utf-8");
@@ -1704,7 +1714,7 @@ async fn export_pq(
     }
     let pq = pq_of(&st)?;
     let doc = export_document(&api);
-    let bytes = serde_json::to_vec(&doc).unwrap_or_default();
+    let bytes = export_bytes(&doc);
     let sealed = pq.seal(&bytes).map_err(|e| AppError(e.to_string()))?;
     let addr = pq.address().map_err(|e| AppError(e.to_string()))?;
     let body = serde_json::json!({
@@ -4658,6 +4668,7 @@ pub async fn serve(db_path: &PathBuf, addr: &str) -> Result<(), Box<dyn std::err
         admin_api,
     });
     seed_authz(&state);
+    seed_pq_identity(&state);
     let app = router(state);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     eprintln!(
@@ -4666,6 +4677,47 @@ pub async fn serve(db_path: &PathBuf, addr: &str) -> Result<(), Box<dyn std::err
     );
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+/// `IRONSTONE_PQ_SEED` (64 hex characters = the 32-byte seed) pins the dashboard's post-quantum
+/// identity for a fresh store, so an environment has a known ML-DSA-65 address to verify against —
+/// the equivalent of a certificate fingerprint the estate can check out of band.
+///
+/// A seed already in the store always wins: a rotation made in the console is not undone by the
+/// process environment on the next restart.
+fn seed_pq_identity(state: &Arc<AppState>) {
+    let raw = match std::env::var("IRONSTONE_PQ_SEED") {
+        Ok(v) if !v.trim().is_empty() => v,
+        _ => return,
+    };
+    let id = match PqIdentity::from_hex(raw.trim()) {
+        Ok(id) => id,
+        Err(e) => {
+            eprintln!("IRONSTONE_PQ_SEED is not a 32-byte hex seed ({e}); ignoring it");
+            return;
+        }
+    };
+    let store = state.store.lock().unwrap();
+    match store.get_setting("pq_seed") {
+        Ok(Some(_)) => {
+            if let Ok(existing) = store.pq_identity() {
+                eprintln!(
+                    "pq identity: from the store ({}) — IRONSTONE_PQ_SEED not applied",
+                    existing.address().unwrap_or_default()
+                );
+            }
+        }
+        _ => {
+            if let Err(e) = store.set_setting("pq_seed", &id.to_hex()) {
+                eprintln!("could not store IRONSTONE_PQ_SEED: {e}");
+                return;
+            }
+            eprintln!(
+                "pq identity: seeded from IRONSTONE_PQ_SEED ({})",
+                id.address().unwrap_or_default()
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -5297,6 +5349,26 @@ mod http_tests {
         assert_eq!(st, StatusCode::OK);
         assert!(hdrs.contains_key("x-pq-address"), "signed export carries the PQ address");
         assert!(!sig.is_empty());
+
+        // The signature must verify over the bytes /export.json actually serves — a consumer that
+        // downloads both and checks them must not have to re-serialise anything.
+        let (st, _, doc) = send(&h.app, get("/apis/pets/export.json", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        let sig_bytes = hex::decode(sig.trim()).expect("the signature is hex");
+        let vk = pq_of(&h.state).unwrap().verifying_key_bytes().unwrap();
+        assert!(
+            dashboard_core::pq::verify(&vk, doc.as_bytes(), &sig_bytes),
+            "the ML-DSA-65 signature must verify over the served export bytes"
+        );
+        assert!(
+            !dashboard_core::pq::verify(&vk, format!("{doc} ").as_bytes(), &sig_bytes),
+            "a single trailing byte must break the signature"
+        );
+        assert_eq!(
+            hdrs.get("x-pq-address").unwrap().to_str().unwrap(),
+            pq_of(&h.state).unwrap().address().unwrap(),
+            "the address header is the identity that signed"
+        );
 
         let (st, _, pq) = send(&h.app, get("/apis/pets/export.pq", &cookie)).await;
         assert_eq!(st, StatusCode::OK);
