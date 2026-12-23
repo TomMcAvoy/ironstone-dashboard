@@ -556,6 +556,85 @@ paths:\n  /pets:\n    get:\n      operationId: listPets\n      responses:\n     
         assert_eq!(store.stats().unwrap().routes, 1);
         assert!(store.spec_text("pet-store").unwrap().is_some());
     }
+
+    #[test]
+    fn tenant_helpers_and_a_file_backed_store() {
+        let mut store = Store::open_in_memory().expect("open");
+        let outcome = import_document(SPEC, None, "", "now").expect("import");
+        store.save(&outcome, SPEC).expect("save");
+        assert_eq!(store.tenants().unwrap(), vec!["default".to_string()]);
+        assert_eq!(store.list_for_tenant("default").unwrap().len(), 1);
+        assert!(store.list_for_tenant("acme").unwrap().is_empty());
+
+        assert!(store.set_tenant("pet-store", "acme", "later").unwrap());
+        assert!(!store.set_tenant("no-such-api", "acme", "later").unwrap());
+        assert_eq!(store.tenants().unwrap(), vec!["acme".to_string()]);
+        assert_eq!(store.list_for_tenant("acme").unwrap().len(), 1);
+
+        // open(path) creates missing parent directories, the schema and migrations.
+        let dir = std::env::temp_dir().join(format!("ironstone-store-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("nested").join("dashboard.db");
+        let mut on_disk = Store::open(&file).expect("open a file store");
+        on_disk.save(&outcome, SPEC).expect("save");
+        assert!(file.exists(), "the database file was created");
+        let reopened = Store::open(&file).expect("reopen the same file");
+        assert!(reopened.get("pet-store").unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn consumers_subscriptions_and_user_roles_round_trip() {
+        let mut store = Store::open_in_memory().expect("open");
+        let outcome = import_document(SPEC, None, "", "now").expect("import");
+        store.save(&outcome, SPEC).expect("save");
+
+        // A consumer needs a name.
+        assert!(matches!(store.create_consumer("   ", None, "now"), Err(Error::Invalid(_))));
+
+        let c = store.create_consumer("Acme", Some("ops@acme.test"), "now").expect("consumer");
+        assert!(c.key.starts_with("isk_"));
+        assert_eq!(store.list_consumers().unwrap().len(), 1);
+        assert_eq!(store.consumer_for_key(&c.key).unwrap().unwrap().id, c.id);
+        assert!(store.consumer_for_key("isk_not_a_key").unwrap().is_none());
+
+        assert!(store.subscribe(&c.id, "pet-store").unwrap());
+        assert!(store.is_subscribed(&c.id, "pet-store").unwrap());
+        assert_eq!(store.subscribers_of("pet-store").unwrap(), vec![(c.id.clone(), "Acme".to_string())]);
+        assert!(store.unsubscribe(&c.id, "pet-store").unwrap());
+        assert!(!store.is_subscribed(&c.id, "pet-store").unwrap());
+        assert!(store.subscribers_of("pet-store").unwrap().is_empty());
+
+        assert!(store.revoke_consumer(&c.id).unwrap());
+        assert!(!store.revoke_consumer("c-nope").unwrap());
+
+        store.create_user("u-1", "u1@localhost", "U1", "default", "viewer", "hash", "now").unwrap();
+        assert!(store.set_user_roles("u-1", "admin,editor").unwrap());
+        assert!(store.set_user_mfa("u-1", true).unwrap());
+        let u = &store.list_users().unwrap()[0];
+        assert!(u.roles.iter().any(|r| r == "admin"));
+        assert!(u.mfa_enabled);
+        assert!(!store.set_user_roles("u-nope", "admin").unwrap());
+        assert!(!store.set_user_mfa("u-nope", true).unwrap());
+    }
+
+    #[test]
+    fn calls_are_counted_per_api_and_per_status() {
+        let mut store = Store::open_in_memory().expect("open");
+        let outcome = import_document(SPEC, None, "", "now").expect("import");
+        store.save(&outcome, SPEC).expect("save");
+        store.record_call("t1", "pet-store", Some("GET:/pets"), "GET", "/pets", 200, "test").unwrap();
+        store.record_call("t2", "pet-store", None, "POST", "/pets", 404, "test").unwrap();
+        store.record_call("t3", "other-api", None, "GET", "/", 500, "test").unwrap();
+
+        let per_status = store.calls_by_status(Some("pet-store")).unwrap();
+        assert_eq!(per_status.len(), 2);
+        assert!(per_status.iter().any(|s| s.status == 200 && s.count == 1));
+        assert!(per_status.iter().any(|s| s.status == 404));
+        let by_api = store.calls_by_api().unwrap();
+        assert_eq!(by_api.len(), 2, "two APIs have recorded calls");
+        assert_eq!(store.call_totals().unwrap(), 3);
+    }
 }
 
 impl Store {

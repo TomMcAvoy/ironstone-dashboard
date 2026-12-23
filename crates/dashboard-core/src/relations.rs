@@ -440,4 +440,60 @@ mod tests {
         ]);
         assert_eq!(r.len(), 1);
     }
+
+    #[test]
+    fn tuples_round_trip_through_sqlite_and_can_be_deleted() {
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory sqlite");
+        conn.execute_batch(
+            "CREATE TABLE tuples (subject TEXT NOT NULL, relation TEXT NOT NULL, object TEXT NOT NULL, PRIMARY KEY (subject, relation, object));",
+        )
+        .expect("schema");
+
+        // An empty graph loads, is empty, and says so.
+        let mut r = Relations::load(&conn).expect("load empty");
+        assert!(r.is_empty());
+        assert_eq!(r.all().len(), 0);
+        assert!(Relations::empty().is_empty());
+
+        // write inserts once; a duplicate is ignored and reports false.
+        let t = user_is("anne@example.test", "admin", "tenant:acme");
+        assert!(r.write(&conn, &t).expect("write"));
+        assert!(!r.write(&conn, &t).expect("write duplicate"));
+        assert!(has_tuple(&conn, &t).expect("has_tuple"));
+        assert_eq!(r.all().len(), 1);
+
+        // A second graph loads the same tuple back from the table (the row mapping loop).
+        let loaded = Relations::load(&conn).expect("load one");
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded.check(&t.user, "admin", "tenant:acme"));
+        assert!(has_tuple(&conn, &t).unwrap());
+
+        // delete removes it from the table and from memory, and reports false the second time.
+        assert!(r.delete(&conn, &t).expect("delete"));
+        assert!(!r.delete(&conn, &t).expect("delete again"));
+        assert!(!has_tuple(&conn, &t).unwrap());
+        assert!(r.is_empty());
+        assert!(!r.check(&t.user, "admin", "tenant:acme"), "a deleted tuple grants nothing");
+
+        // consumer_belongs_to is tenant -> consumer, like api_belongs_to.
+        let c = consumer_belongs_to("c-acme", "acme");
+        assert_eq!(c.user, "tenant:acme");
+        assert_eq!(c.relation, "tenant");
+        assert_eq!(c.object, "consumer:c-acme");
+    }
+
+    #[test]
+    fn an_unknown_type_or_relation_is_refused_not_guessed() {
+        let r = rel(&[("user:anne", "admin", "tenant:acme")]);
+        // no such object type, and no such relation on a known type: both are a plain false.
+        assert!(!r.check("user:anne", "admin", "spaceship:enterprise"));
+        assert!(!r.check("user:anne", "nonsense", "tenant:acme"));
+        // a cycle in the tuples must terminate (visited set), not recurse forever.
+        let cyclic = rel(&[
+            ("user:anne", "member", "tenant:acme"),
+            ("tenant:acme", "parent", "tenant:loop"),
+            ("tenant:loop", "parent", "tenant:acme"),
+        ]);
+        let _ = cyclic.check("user:anne", "member", "tenant:loop");
+    }
 }
