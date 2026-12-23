@@ -196,22 +196,47 @@ pub struct DeployOutcome {
 }
 
 impl Target {
-    /// `IRONSTONE_GATEWAY_DEPLOY_URL` (plus optional `IRONSTONE_GATEWAY_ADMIN_TOKEN`) selects HTTP;
-    /// otherwise the document is written under `IRONSTONE_DEPLOY_DIR` (default `data/deploy`).
+    /// Where a delivery goes, from the environment:
+    ///
+    /// 1. `IRONSTONE_GATEWAY_DEPLOY_URL` if set (an explicit URL wins);
+    /// 2. otherwise `IRONSTONE_ADMIN_API_URL` — the SAME base URL the console already uses for its
+    ///    reads, which on `.196` is `https://127.0.0.1:9543` (the mTLS admin API) — with the
+    ///    gateway's real OpenAPI ingest path appended: `POST /api/admin/openapi/import`;
+    /// 3. otherwise the document is written under `IRONSTONE_DEPLOY_DIR` (default `data/deploy`).
+    ///
+    /// There is **no** plain `127.0.0.1:8080` default: the gateway's admin API is reached over the
+    /// mTLS hop, and `8080/api/admin` is the leg the owner ruled out ("even loopback must be
+    /// mTLS"). `IRONSTONE_GATEWAY_ADMIN_TOKEN` is still honoured when set.
     pub fn from_env() -> Target {
-        let dir = std::env::var("IRONSTONE_DEPLOY_DIR")
-            .ok()
-            .filter(|d| !d.trim().is_empty())
-            .unwrap_or_else(|| "data/deploy".to_string());
-        if let Ok(url) = std::env::var("IRONSTONE_GATEWAY_DEPLOY_URL") {
-            let url = url.trim().to_string();
-            if !url.is_empty() {
-                let token = std::env::var("IRONSTONE_GATEWAY_ADMIN_TOKEN")
-                    .ok()
-                    .filter(|t| !t.trim().is_empty());
-                return Target::Http { url, token };
-            }
+        Self::from_values(
+            std::env::var("IRONSTONE_GATEWAY_DEPLOY_URL").ok(),
+            std::env::var("IRONSTONE_ADMIN_API_URL").ok(),
+            std::env::var("IRONSTONE_GATEWAY_ADMIN_TOKEN").ok(),
+            std::env::var("IRONSTONE_DEPLOY_DIR").ok(),
+        )
+    }
+
+    /// The testable form of [`Self::from_env`]: every input is a parameter, so a test can cover
+    /// each ordering without touching the process environment.
+    pub fn from_values(
+        deploy_url: Option<String>,
+        admin_api_url: Option<String>,
+        token: Option<String>,
+        deploy_dir: Option<String>,
+    ) -> Target {
+        let clean = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let token = clean(token);
+        if let Some(url) = clean(deploy_url) {
+            return Target::Http { url, token };
         }
+        if let Some(base) = clean(admin_api_url) {
+            let base = base.trim_end_matches('/').to_string();
+            return Target::Http {
+                url: format!("{base}/api/admin/openapi/import"),
+                token,
+            };
+        }
+        let dir = clean(deploy_dir).unwrap_or_else(|| "data/deploy".to_string());
         Target::File {
             dir: PathBuf::from(dir),
         }
@@ -237,6 +262,7 @@ impl Target {
         version: i64,
         reason: &str,
         doc: &str,
+        spec: Option<&str>,
     ) -> DeployOutcome {
         match self {
             Target::File { dir } => match write_release(dir, tenant, api_id, version, reason, doc) {
@@ -271,7 +297,36 @@ impl Target {
                 }
                 let sep = if url.contains('?') { '&' } else { '?' };
                 let target = format!("{url}{sep}tenant_id={}", encode_query(tenant));
-                match http_post(&target, doc, &headers) {
+                // `POST /api/admin/openapi/import` — the gateway's real ingest endpoint — takes the
+                // ORIGINAL OpenAPI document in `spec_json`, not the console's release document
+                // (measured: the release document is a 400 "Failed to parse OpenAPI spec", because
+                // the importer parses `openapi` + `paths`). Any other target receives the release
+                // document unchanged.
+                //
+                // The importer parses JSON ONLY (`serde_json::from_str`), and the console keeps
+                // the spec as it was imported — usually YAML. Measured on .196, 2026-12-23T21:33Z:
+                // sending the stored YAML answered 400 `Failed to parse OpenAPI spec: expected
+                // value at line 1 column 1`. So a YAML spec is converted to JSON here.
+                let payload = if url.ends_with("/api/admin/openapi/import") {
+                    let raw = spec.unwrap_or(doc);
+                    let as_json = serde_json::from_str::<Value>(raw).ok().or_else(|| {
+                        serde_yaml_ng::from_str::<Value>(raw).ok()
+                    });
+                    let spec_json = match as_json {
+                        Some(v) => v.to_string(),
+                        // unparseable as either: send it as-is and let the gateway's own 400 be
+                        // the recorded detail, rather than inventing an error here
+                        None => raw.to_string(),
+                    };
+                    serde_json::json!({
+                        "spec_json": spec_json,
+                        "tenant_id": tenant,
+                    })
+                    .to_string()
+                } else {
+                    doc.to_string()
+                };
+                match http_post(&target, &payload, &headers) {
                     Ok((status, body)) => {
                         let ref_id = serde_json::from_str::<Value>(&body)
                             .ok()
@@ -358,9 +413,14 @@ fn write_release(
 /// address the operator configures. TLS is terminated in front of the gateway admin API (or the
 /// target is loopback); `https://` is refused by name rather than silently downgraded.
 fn http_post(url: &str, body: &str, headers: &[(String, String)]) -> Result<(u16, String), String> {
+    // `https://` goes through the console's own mTLS admin-API client (IRONSTONE_ADMIN_API_CA,
+    // _CLIENT_CERT, _CLIENT_KEY) — the same certificate its reads use. This is the live path: on
+    // .196 the admin API is https://127.0.0.1:9543 and there is no plain listener to fall back to.
+    if url.starts_with("https://") {
+        return crate::admin_api::post_raw(url, body, headers);
+    }
     let rest = url.strip_prefix("http://").ok_or_else(|| {
-        "only http:// deploy targets are supported — terminate TLS in front of the gateway admin API"
-            .to_string()
+        "the deploy target must start with http:// or https://".to_string()
     })?;
     let (hostport, path) = split_host_and_path(rest);
     let addr_str = host_port_or_default(hostport);
@@ -546,7 +606,7 @@ paths:
         let _ = std::fs::remove_dir_all(&dir);
         let t = Target::File { dir: dir.clone() };
         let doc = document_text(&release_document(&api(), 1, "first deploy"));
-        let out = t.deploy("acme", "pets", 1, "first deploy", &doc);
+        let out = t.deploy("acme", "pets", 1, "first deploy", &doc, None);
         assert!(out.ok, "{}", out.detail);
         assert_eq!(out.gateway_ref.as_deref(), Some("acme/pets@v1"));
         // namespaced by tenant first: one tenant cannot write into another's directory
@@ -562,7 +622,7 @@ paths:
         assert!(hist.contains("first deploy"));
         // a second deployment is a new file, not an overwrite of the first
         let doc2 = document_text(&release_document(&api(), 2, "second deploy"));
-        let out2 = t.deploy("acme", "pets", 2, "second deploy", &doc2);
+        let out2 = t.deploy("acme", "pets", 2, "second deploy", &doc2, None);
         assert!(out2.ok, "{}", out2.detail);
         assert!(tenant_dir.join("v1.json").exists());
         assert!(tenant_dir.join("v2.json").exists());
@@ -574,7 +634,7 @@ paths:
             2
         );
         // another tenant's API with the same id is a different directory
-        let out3 = t.deploy("globex", "pets", 1, "first deploy for globex", &doc);
+        let out3 = t.deploy("globex", "pets", 1, "first deploy for globex", &doc, None);
         assert!(out3.ok, "{}", out3.detail);
         assert!(dir.join("globex").join("pets").join("v1.json").exists());
         let _ = std::fs::remove_dir_all(&dir);
@@ -636,7 +696,7 @@ paths:
             token: Some("tok".into()),
         };
         let doc = document_text(&release_document(&api(), 4, "first deploy"));
-        let out = t.deploy("acme", "pets", 4, "first deploy", &doc);
+        let out = t.deploy("acme", "pets", 4, "first deploy", &doc, None);
         let req = handle.join().unwrap();
         assert!(out.ok, "{}", out.detail);
         assert_eq!(out.http_status, Some(201));
@@ -653,14 +713,86 @@ paths:
     }
 
     #[test]
-    fn an_https_target_is_refused_by_name() {
+    fn an_https_target_goes_through_the_mtls_client_and_a_failure_is_recorded() {
+        // `https://` is no longer refused by the release target: it goes through
+        // `admin_api::post_raw`, the same mTLS client the console's reads use. The
+        // refusal-by-name for an https target with no TLS material lives in admin_api's own tests
+        // (`https_and_missing_scheme_are_refused_by_name`); the point here is that a failed
+        // delivery is recorded, never raised.
         let t = Target::Http {
-            url: "https://gw.example/api".to_string(),
+            url: "https://127.0.0.1:9/api".to_string(),
             token: None,
         };
-        let out = t.deploy("acme", "pets", 1, "first deploy", "{}");
+        let out = t.deploy("acme", "pets", 1, "first deploy", "{}", None);
         assert!(!out.ok);
-        assert!(out.detail.contains("http://"), "{}", out.detail);
+        assert!(out.http_status.is_none());
+        assert!(!out.detail.is_empty(), "the reason must be recorded");
+    }
+
+    #[test]
+    fn the_admin_api_url_becomes_the_openapi_ingest_target_and_never_8080() {
+        // 1. only the admin API URL: the same mTLS base the console reads from, with the gateway's
+        //    real ingest path appended.
+        let t = Target::from_values(None, Some("https://127.0.0.1:9543/".into()), None, None);
+        assert_eq!(
+            t.describe(),
+            "http https://127.0.0.1:9543/api/admin/openapi/import"
+        );
+        // 2. an explicit deploy URL still wins.
+        let t = Target::from_values(
+            Some("http://127.0.0.1:9100/docs".into()),
+            Some("https://127.0.0.1:9543".into()),
+            Some("tok".into()),
+            None,
+        );
+        assert_eq!(t.describe(), "http http://127.0.0.1:9100/docs");
+        // 3. neither: the file target, with the given directory or the default.
+        let t = Target::from_values(None, None, None, Some("/var/lib/deploy".into()));
+        assert_eq!(t.describe(), "file /var/lib/deploy");
+        let t = Target::from_values(None, None, None, None);
+        assert_eq!(t.describe(), "file data/deploy");
+        // 4. and there is no plain 8080 default anywhere in the derivation.
+        assert!(!t.describe().contains("8080"));
+    }
+
+    #[test]
+    fn the_openapi_ingest_target_wraps_the_spec_in_spec_json() {
+        let (port, handle) = fake_gateway(http_reply("200 OK", "{\"status\":\"ok\"}"));
+        let t = Target::Http {
+            url: format!("http://127.0.0.1:{port}/api/admin/openapi/import"),
+            token: None,
+        };
+        let spec = "{\"openapi\":\"3.0.3\",\"info\":{\"title\":\"x\"},\"paths\":{}}";
+        let out = t.deploy("acme", "pets", 1, "auto-deploy", "{\"release\":true}", Some(spec));
+        let req = handle.join().unwrap();
+        assert!(out.ok, "{}", out.detail);
+        // the original spec travels in `spec_json` (the gateway parses OpenAPI there), not the
+        // console's release document
+        assert!(req.contains("\"spec_json\""), "{req}");
+        assert!(req.contains("\\\"openapi\\\":\\\"3.0.3\\\""), "{req}");
+        assert!(req.contains("\"tenant_id\":\"acme\""), "{req}");
+    }
+
+    /// The console keeps a spec as imported — usually YAML — and the gateway's importer parses
+    /// JSON only. Measured on .196 at 21:33Z: the stored YAML sent as `spec_json` answered 400
+    /// `Failed to parse OpenAPI spec: expected value at line 1 column 1`. So the target converts.
+    #[test]
+    fn a_yaml_spec_is_converted_to_json_for_the_openapi_ingest() {
+        let (port, handle) = fake_gateway(http_reply("200 OK", "{\"status\":\"ok\"}"));
+        let t = Target::Http {
+            url: format!("http://127.0.0.1:{port}/api/admin/openapi/import"),
+            token: None,
+        };
+        let yaml = "openapi: 3.0.3\ninfo:\n  title: y\n  version: \"1\"\npaths:\n  /get:\n    get:\n      responses:\n        \"200\":\n          description: ok\n";
+        let out = t.deploy("acme", "pets", 1, "auto-deploy", "{}", Some(yaml));
+        let req = handle.join().unwrap();
+        assert!(out.ok, "{}", out.detail);
+        // the JSON spec is a string inside spec_json, so its quotes arrive escaped
+        assert!(req.contains("\\\"openapi\\\":\\\"3.0.3\\\""), "{req}");
+        assert!(
+            !req.contains("openapi: 3.0.3"),
+            "the YAML must not be sent raw: {req}"
+        );
     }
 
     #[test]
@@ -678,10 +810,27 @@ paths:
         unsafe {
             std::env::remove_var("IRONSTONE_GATEWAY_DEPLOY_URL");
             std::env::remove_var("IRONSTONE_GATEWAY_ADMIN_TOKEN");
+            // The admin API URL is a second source for the target (it becomes the OpenAPI ingest
+            // URL), so it must be cleared here or the "nothing set" case below would see it.
+            std::env::remove_var("IRONSTONE_ADMIN_API_URL");
             std::env::set_var("IRONSTONE_DEPLOY_DIR", "/tmp/ironstone-deploy-test");
         }
         let file = Target::from_env();
         assert_eq!(file.describe(), "file /tmp/ironstone-deploy-test");
+
+        // With only the admin API URL set (as on .196), the target is the gateway's OpenAPI
+        // ingest over that same mTLS base — never a plain 8080.
+        unsafe {
+            std::env::set_var("IRONSTONE_ADMIN_API_URL", "https://127.0.0.1:9543");
+        }
+        let derived = Target::from_env();
+        assert_eq!(
+            derived.describe(),
+            "http https://127.0.0.1:9543/api/admin/openapi/import"
+        );
+        unsafe {
+            std::env::remove_var("IRONSTONE_ADMIN_API_URL");
+        }
 
         unsafe {
             std::env::set_var("IRONSTONE_GATEWAY_DEPLOY_URL", "http://127.0.0.1:8080/api/admin/provisioning/documents");
@@ -723,7 +872,7 @@ paths:
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("acme"), "not a directory").unwrap();
         let t = Target::File { dir: dir.clone() };
-        let out = t.deploy("acme", "pets", 1, "first deploy", "{}");
+        let out = t.deploy("acme", "pets", 1, "first deploy", "{}", None);
         assert!(!out.ok, "{}", out.detail);
         assert!(out.http_status.is_none());
         assert!(out.gateway_ref.is_none());
@@ -735,7 +884,7 @@ paths:
         let _ = std::fs::remove_dir_all(&dir2);
         std::fs::create_dir_all(dir2.join("acme").join("pets").join("history.jsonl")).unwrap();
         let t2 = Target::File { dir: dir2.clone() };
-        let out2 = t2.deploy("acme", "pets", 1, "first deploy", "{}");
+        let out2 = t2.deploy("acme", "pets", 1, "first deploy", "{}", None);
         assert!(!out2.ok, "{}", out2.detail);
         assert!(out2.detail.starts_with("open history: "), "{}", out2.detail);
 
@@ -774,7 +923,7 @@ paths:
         ] {
             let (port, handle) = fake_gateway(http_reply("200 OK", body));
             let t = Target::Http { url: format!("http://127.0.0.1:{port}/d"), token: None };
-            let out = t.deploy("acme", "pets", 5, "first deploy", "{}");
+            let out = t.deploy("acme", "pets", 5, "first deploy", "{}", None);
             let req = handle.join().expect("gateway");
             assert!(out.ok, "{}", out.detail);
             assert_eq!(out.gateway_ref.as_deref(), want, "body {body} — req {req}");
@@ -785,7 +934,7 @@ paths:
     fn the_http_target_reports_resolve_connect_and_read_failures_without_panicking() {
         // a host that cannot resolve
         let t = Target::Http { url: "http://no-such-host.invalid/d".into(), token: None };
-        let out = t.deploy("acme", "pets", 1, "first deploy", "{}");
+        let out = t.deploy("acme", "pets", 1, "first deploy", "{}", None);
         assert!(!out.ok, "{}", out.detail);
         assert!(out.detail.starts_with("cannot resolve "), "{}", out.detail);
         assert!(out.detail.contains("no-such-host.invalid"), "{}", out.detail);
@@ -796,7 +945,7 @@ paths:
             l.local_addr().unwrap().port()
         };
         let t = Target::Http { url: format!("http://127.0.0.1:{port}/d"), token: None };
-        let out = t.deploy("acme", "pets", 1, "first deploy", "{}");
+        let out = t.deploy("acme", "pets", 1, "first deploy", "{}", None);
         assert!(!out.ok, "{}", out.detail);
         assert!(out.detail.starts_with("connect "), "{}", out.detail);
 
@@ -810,7 +959,7 @@ paths:
             drop(s);
         });
         let t = Target::Http { url: format!("http://127.0.0.1:{rport}/d"), token: None };
-        let out = t.deploy("acme", "pets", 1, "first deploy", "{}");
+        let out = t.deploy("acme", "pets", 1, "first deploy", "{}", None);
         h.join().expect("reset thread");
         assert!(!out.ok, "{}", out.detail);
         assert!(out.detail.starts_with("read: "), "{}", out.detail);

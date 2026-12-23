@@ -757,6 +757,27 @@ fn http_request(
     }
 }
 
+/// One POST to an absolute URL, using the same transport as every other admin API call:
+/// `https://` goes over the mTLS client certificate from `IRONSTONE_ADMIN_API_CA`,
+/// `_CLIENT_CERT` and `_CLIENT_KEY`, and an `https://` target with no material is refused by
+/// name rather than downgraded. The console's deploy target uses this so a delivery to the
+/// gateway's admin API travels over the same certificate as its reads — never plain HTTP.
+pub fn post_raw(
+    url: &str,
+    body: &str,
+    headers: &[(String, String)],
+) -> Result<(u16, String), String> {
+    let tls = AdminTls::from_env();
+    http_request(
+        "POST",
+        url,
+        Some(body),
+        headers,
+        Duration::from_secs(5),
+        &tls,
+    )
+}
+
 fn split_host_and_path(rest: &str) -> (&str, &str) {
     match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),

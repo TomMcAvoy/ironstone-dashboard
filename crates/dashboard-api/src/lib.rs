@@ -3821,7 +3821,21 @@ fn deliver(
         )?;
     }
     let requested_at = dashboard_core::now_rfc3339();
-    let outcome = st.target.deploy(&tenant, api_id, version, reason, &text);
+    // The gateway's OpenAPI ingest endpoint takes the ORIGINAL spec text; the version ledger keeps
+    // the stamped release document. Both come from the same api_id, so a delivery cannot disagree
+    // with what was recorded.
+    let spec_for_target = {
+        let store = st.store.lock().unwrap();
+        store.spec_text(api_id).ok().flatten()
+    };
+    let outcome = st.target.deploy(
+        &tenant,
+        api_id,
+        version,
+        reason,
+        &text,
+        spec_for_target.as_deref(),
+    );
     let finished_at = dashboard_core::now_rfc3339();
     {
         let store = st.store.lock().unwrap();
