@@ -19,3 +19,4 @@ data/*.db-shm
 # local secrets
 .env
 .env.*
+.coverage/
