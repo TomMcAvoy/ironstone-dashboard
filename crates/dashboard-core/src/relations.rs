@@ -2,7 +2,7 @@
 //!
 //! OpenFGA's model (`policies/openfga/model.fga`) is a relationship graph: *who is related to
 //! what*. A real OpenFGA is a service; until one is running in the estate, this module implements
-//! the same model over SQLite tuples with the same semantics for the subset the dashboard uses
+//! the same model over the store's `tuples` table with the same semantics for the subset the dashboard uses
 //! (`tenant`, `api`, `route`, `consumer`, `release`, `team`) so the two halves of rule 9 —
 //! relationships here, conditions in Cedar — can both be evaluated and both be tested offline.
 //!
@@ -17,9 +17,8 @@
 
 use std::collections::HashSet;
 
-use rusqlite::{params, Connection, OptionalExtension};
-
 use crate::Error;
+use crate::store::Store;
 
 /// The relations each object type defines. Direct tuples, implications on the same object, and
 /// the parent relation + parent relation that derives them (OpenFGA's `tenant->member`).
@@ -111,8 +110,8 @@ pub struct Tuple {
     pub object: String,
 }
 
-/// The relationship store: tuples in the same SQLite file as everything else, so a backup is one
-/// file and the audit is one transaction.
+/// The relationship store: tuples in the same database as everything else, so a backup is one
+/// file (or one database) and the audit is one transaction.
 #[derive(Debug, Clone)]
 pub struct Relations {
     tuples: Vec<Tuple>,
@@ -135,23 +134,27 @@ impl Relations {
         Relations { tuples: out }
     }
 
-    pub fn load(conn: &Connection) -> Result<Relations, Error> {
-        let mut stmt = conn.prepare("SELECT subject, relation, object FROM tuples")?;
-        let rows = stmt.query_map([], |r| {
+    pub fn load(store: &Store) -> Result<Relations, Error> {
+        let tuples = store.query("SELECT subject, relation, object FROM tuples", &[], |r| {
             Ok(Tuple {
-                user: r.get(0)?,
-                relation: r.get(1)?,
-                object: r.get(2)?,
+                user: r.text(0)?,
+                relation: r.text(1)?,
+                object: r.text(2)?,
             })
         })?;
-        let tuples = rows.collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(Relations::from_tuples(tuples))
     }
 
-    pub fn write(&mut self, conn: &Connection, tuple: &Tuple) -> Result<bool, Error> {
-        let n = conn.execute(
-            "INSERT OR IGNORE INTO tuples (subject, relation, object) VALUES (?1,?2,?3)",
-            params![tuple.user, tuple.relation, tuple.object],
+    pub fn write(&mut self, store: &Store, tuple: &Tuple) -> Result<bool, Error> {
+        // `INSERT OR IGNORE` is SQLite; `ON CONFLICT DO NOTHING` (no target needed) is the
+        // spelling both backends accept.
+        let n = store.exec(
+            "INSERT INTO tuples (subject, relation, object) VALUES (?1,?2,?3) ON CONFLICT DO NOTHING",
+            &[
+                tuple.user.as_str().into(),
+                tuple.relation.as_str().into(),
+                tuple.object.as_str().into(),
+            ],
         )?;
         if n > 0 {
             self.tuples.push(tuple.clone());
@@ -161,10 +164,14 @@ impl Relations {
         }
     }
 
-    pub fn delete(&mut self, conn: &Connection, tuple: &Tuple) -> Result<bool, Error> {
-        let n = conn.execute(
+    pub fn delete(&mut self, store: &Store, tuple: &Tuple) -> Result<bool, Error> {
+        let n = store.exec(
             "DELETE FROM tuples WHERE subject = ?1 AND relation = ?2 AND object = ?3",
-            params![tuple.user, tuple.relation, tuple.object],
+            &[
+                tuple.user.as_str().into(),
+                tuple.relation.as_str().into(),
+                tuple.object.as_str().into(),
+            ],
         )?;
         self.tuples.retain(|t| t != tuple);
         Ok(n > 0)
@@ -301,14 +308,16 @@ pub fn user_is(user: &str, relation: &str, object: &str) -> Tuple {
 }
 
 /// True when a tuple exists (used by the seeding to stay idempotent).
-pub fn has_tuple(conn: &Connection, tuple: &Tuple) -> Result<bool, Error> {
-    let found: Option<i64> = conn
-        .query_row(
-            "SELECT 1 FROM tuples WHERE subject = ?1 AND relation = ?2 AND object = ?3",
-            params![tuple.user, tuple.relation, tuple.object],
-            |r| r.get(0),
-        )
-        .optional()?;
+pub fn has_tuple(store: &Store, tuple: &Tuple) -> Result<bool, Error> {
+    let found = store.query_opt(
+        "SELECT 1 FROM tuples WHERE subject = ?1 AND relation = ?2 AND object = ?3",
+        &[
+            tuple.user.as_str().into(),
+            tuple.relation.as_str().into(),
+            tuple.object.as_str().into(),
+        ],
+        |r| r.i64(0),
+    )?;
     Ok(found.is_some())
 }
 
@@ -442,36 +451,32 @@ mod tests {
     }
 
     #[test]
-    fn tuples_round_trip_through_sqlite_and_can_be_deleted() {
-        let conn = rusqlite::Connection::open_in_memory().expect("in-memory sqlite");
-        conn.execute_batch(
-            "CREATE TABLE tuples (subject TEXT NOT NULL, relation TEXT NOT NULL, object TEXT NOT NULL, PRIMARY KEY (subject, relation, object));",
-        )
-        .expect("schema");
+    fn tuples_round_trip_through_the_store_and_can_be_deleted() {
+        let store = Store::open_in_memory().expect("in-memory store");
 
         // An empty graph loads, is empty, and says so.
-        let mut r = Relations::load(&conn).expect("load empty");
+        let mut r = Relations::load(&store).expect("load empty");
         assert!(r.is_empty());
         assert_eq!(r.all().len(), 0);
         assert!(Relations::empty().is_empty());
 
         // write inserts once; a duplicate is ignored and reports false.
         let t = user_is("anne@example.test", "admin", "tenant:acme");
-        assert!(r.write(&conn, &t).expect("write"));
-        assert!(!r.write(&conn, &t).expect("write duplicate"));
-        assert!(has_tuple(&conn, &t).expect("has_tuple"));
+        assert!(r.write(&store, &t).expect("write"));
+        assert!(!r.write(&store, &t).expect("write duplicate"));
+        assert!(has_tuple(&store, &t).expect("has_tuple"));
         assert_eq!(r.all().len(), 1);
 
         // A second graph loads the same tuple back from the table (the row mapping loop).
-        let loaded = Relations::load(&conn).expect("load one");
+        let loaded = Relations::load(&store).expect("load one");
         assert_eq!(loaded.len(), 1);
         assert!(loaded.check(&t.user, "admin", "tenant:acme"));
-        assert!(has_tuple(&conn, &t).unwrap());
+        assert!(has_tuple(&store, &t).unwrap());
 
         // delete removes it from the table and from memory, and reports false the second time.
-        assert!(r.delete(&conn, &t).expect("delete"));
-        assert!(!r.delete(&conn, &t).expect("delete again"));
-        assert!(!has_tuple(&conn, &t).unwrap());
+        assert!(r.delete(&store, &t).expect("delete"));
+        assert!(!r.delete(&store, &t).expect("delete again"));
+        assert!(!has_tuple(&store, &t).unwrap());
         assert!(r.is_empty());
         assert!(!r.check(&t.user, "admin", "tenant:acme"), "a deleted tuple grants nothing");
 

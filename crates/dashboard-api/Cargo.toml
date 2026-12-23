@@ -3,6 +3,16 @@ name = "dashboard-api"
 version = "0.1.0"
 edition = "2024"
 
+# Explicit so the two binaries are named: the server keeps the package name (the CLI tests look
+# it up as `CARGO_BIN_EXE_dashboard-api`), and the SQLite → Postgres copy is `dashboard-migrate`.
+[[bin]]
+name = "dashboard-api"
+path = "src/main.rs"
+
+[[bin]]
+name = "dashboard-migrate"
+path = "src/bin/dashboard-migrate.rs"
+
 [dependencies]
 axum = "0.8.9"
 axum-server = { version = "0.8", features = ["tls-rustls"] }

@@ -42,6 +42,12 @@ pub mod tls;
 
 pub static SPAN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// The reason recorded when an opt-in automatic deploy delivers an API. A deployment without a
+/// reason is refused (Cedar `forbid-deploy-without-reason`, `check_reason`), so the automatic
+/// path states its own reason rather than borrowing one an operator never gave.
+const AUTO_DEPLOY_IMPORT_REASON: &str = "auto-deploy on import";
+const AUTO_DEPLOY_PUBLISH_REASON: &str = "auto-deploy on publish";
+
 pub struct AppState {
     pub store: Mutex<Store>,
     /// Where a deployment goes: the gateway's provisioning directory, or its admin API.
@@ -50,6 +56,21 @@ pub struct AppState {
     pub relations: Mutex<Relations>,
     /// Loopback client for the gateway admin API; the admin JWT stays server-side.
     pub admin_api: AdminApi,
+    /// `IRONSTONE_AUTO_DEPLOY`: an import or a publish also delivers through `target`, so a new
+    /// API is live without a second click. Off by default, so the manual deploy step (and every
+    /// test of it) is unchanged; `serve()` reads the environment once rather than per request.
+    pub auto_deploy: bool,
+}
+
+/// `IRONSTONE_AUTO_DEPLOY=1|true|yes|on` turns the automatic deploy on; anything else is off.
+fn auto_deploy_from_env() -> bool {
+    match std::env::var("IRONSTONE_AUTO_DEPLOY") {
+        Ok(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        Err(_) => false,
+    }
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -100,6 +121,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/try", get(try_form).post(try_submit))
         .route("/health", get(health))
         .route("/style.css", get(style_css))
+        .route("/theme.js", get(theme_js))
         .route("/app.js", get(app_js))
         .layer(middleware::from_fn(trace_and_log))
         .with_state(state)
@@ -312,6 +334,9 @@ fn page(title: &str, body: MaudHtml) -> String {
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 title { (title) " — Ironstone Dashboard" }
+                // Before the stylesheet and without `defer`: the persisted skin is applied before
+                // first paint, so a reload never flashes the default theme.
+                script src="/theme.js" {}
                 link rel="stylesheet" href="/style.css";
                 script src="/app.js" defer {}
             }
@@ -345,6 +370,12 @@ fn page(title: &str, body: MaudHtml) -> String {
                     }
                     form class="navsearch" method="get" action="/search" {
                         input type="search" name="q" placeholder="Search APIs and routes";
+                    }
+                    select id="theme-switch" .themeswitch aria-label="Skin" {
+                        option value="" { "Theme: default" }
+                        option value="corporate" { "Corporate" }
+                        option value="store" { "Store" }
+                        option value="merixconnect" { "MerixConnect" }
                     }
                 }
                 main { (body) }
@@ -544,7 +575,21 @@ async fn import_submit(
                 )?;
                 // the relationship the api:viewer/editor derivations need
                 let mut rels = st.relations.lock().unwrap();
-                let _ = rels.write(store.conn(), &api_belongs_to(&id, &tenant));
+                let _ = rels.write(&store, &api_belongs_to(&id, &tenant));
+            }
+            // `IRONSTONE_AUTO_DEPLOY`: deliver the new API straight away so the gateway picks it
+            // up without a second click. It goes through `deliver` — the same authorization,
+            // reason, immutable version and deployment ledger as a manual deploy — so a refusal
+            // in enforce mode leaves the import stored and is audited, not silently skipped.
+            if st.auto_deploy {
+                let _ = deliver(
+                    &st,
+                    &headers,
+                    &outcome.api,
+                    export_document(&outcome.api),
+                    AUTO_DEPLOY_IMPORT_REASON,
+                    "deploy",
+                )?;
             }
             if warnings.is_empty() {
                 Ok(Redirect::to(&format!("/apis/{id}")).into_response())
@@ -821,6 +866,30 @@ async fn set_status(
         let store = st.store.lock().unwrap();
         store.set_status(&id, status, &now)?;
         store.audit(&now, "dashboard", "api.status", &id, status.as_str())?;
+    }
+    // `IRONSTONE_AUTO_DEPLOY`: publishing is when an API is meant to be live, so deliver it
+    // through the same gate, reason, version and ledger as a manual deploy. A denial in enforce
+    // mode leaves the publish in place (audited by `deliver`) and redirects without a version.
+    if st.auto_deploy && status == Status::Published {
+        let api = {
+            let store = st.store.lock().unwrap();
+            store.get(&id)?
+        };
+        if let Some(api) = api {
+            let d = deliver(
+                &st,
+                &headers,
+                &api,
+                export_document(&api),
+                AUTO_DEPLOY_PUBLISH_REASON,
+                "deploy",
+            )?;
+            if let Some(v) = d.version {
+                let ok = d.outcome.map(|o| o.ok).unwrap_or(false);
+                let back = format!("/apis/{id}?deployed={v}&ok={}", if ok { 1 } else { 0 });
+                return Ok(Redirect::to(&back).into_response());
+            }
+        }
     }
     Ok(Redirect::to(&format!("/apis/{id}")).into_response())
 }
@@ -1735,13 +1804,15 @@ async fn export_pq(
 }
 
 async fn health(State(st): State<Arc<AppState>>) -> Result<Json<serde_json::Value>, AppError> {
-    let stats = {
+    let (stats, store_name) = {
         let store = st.store.lock().unwrap();
-        store.stats()?
+        (store.stats()?, store.backend_name())
     };
     Ok(Json(serde_json::json!({
         "status": "ok",
         "service": "ironstone-dashboard",
+        // Which store is the system of record: "sqlite" or "postgres".
+        "store": store_name,
         "apis": stats.apis,
         "routes": stats.routes,
         "published": stats.published,
@@ -1756,6 +1827,17 @@ async fn style_css() -> impl IntoResponse {
     )
 }
 
+async fn theme_js() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        THEME_JS,
+    )
+}
+
 async fn app_js() -> impl IntoResponse {
     (
         StatusCode::OK,
@@ -1766,6 +1848,20 @@ async fn app_js() -> impl IntoResponse {
         APP_JS,
     )
 }
+
+/// The skin, applied before first paint. The value is the key in localStorage and the
+/// `html[data-theme]` selector in `STYLE` — the same contract `../ironexis/src/theme.rs` uses.
+/// A private-mode storage failure leaves the default theme standing rather than throwing.
+const THEME_JS: &str = r#"(function () {
+  'use strict';
+  try {
+    var saved = window.localStorage.getItem('iron_dash_theme');
+    if (saved) {
+      document.documentElement.setAttribute('data-theme', saved);
+    }
+  } catch (e) {}
+})();
+"#;
 
 /// The console's only script: progressive enhancement for reveal, count-up, the link fade-out,
 /// scroll-pane edge fades and the submit label. No dependency, no build step.
@@ -1982,6 +2078,30 @@ const APP_JS: &str = r#"(function () {
     });
   }
 
+  // 8. Skins: the persisted key `/theme.js` reads before first paint. Changing the select
+  //    switches the scoped `html[data-theme]` block immediately and remembers the choice.
+  function setupTheme() {
+    var KEY = 'iron_dash_theme';
+    var sel = document.getElementById('theme-switch');
+    if (!sel) {
+      return;
+    }
+    try {
+      sel.value = window.localStorage.getItem(KEY) || '';
+    } catch (e) {}
+    sel.addEventListener('change', function () {
+      var v = sel.value;
+      if (v) {
+        document.documentElement.setAttribute('data-theme', v);
+      } else {
+        document.documentElement.removeAttribute('data-theme');
+      }
+      try {
+        window.localStorage.setItem(KEY, v);
+      } catch (e) {}
+    });
+  }
+
   if (reduce) {
     revealAll();
   } else {
@@ -1992,6 +2112,7 @@ const APP_JS: &str = r#"(function () {
   setupPanes();
   setupSubmit();
   setupMenus();
+  setupTheme();
 
   window.addEventListener('pageshow', function (event) {
     if (event.persisted) {
@@ -2017,6 +2138,13 @@ const APP_JS: &str = r#"(function () {
 "#;
 
 const STYLE: &str = r#":root{--ink:#0f1b2d;--muted:#5b6b7f;--line:#d8dee7;--bg:#ffffff;--paper:#f6f8fb;--accent:#0e7c86;--red:#b3261e;--green:#1f7a4d;--amber:#b46a00}
+/* Skins: one scoped block per theme, the three the estate's themes/*.json define (corporate,
+   store, merixconnect). Each sets only the tokens the console reads, so a new skin is a block
+   here and an option in the header, never a selector rewrite. Scoped to html[data-theme="…"]
+   so the unscoped :root above stays the default and no skin can restyle another. */
+html[data-theme="corporate"]{--ink:#1d1f24;--muted:#61646d;--line:#e3e0d8;--bg:#fbfaf7;--paper:#ffffff;--accent:#2f4f7f;--red:#a52a2a;--green:#1f7a4d;--amber:#9a6b00}
+html[data-theme="store"]{--ink:#241a13;--muted:#7a6350;--line:#f0ddc9;--bg:#fff8f0;--paper:#ffffff;--accent:#b4471f;--red:#b3261e;--green:#2f7d32;--amber:#a86200}
+html[data-theme="merixconnect"]{--ink:#e8eaf0;--muted:#98a0b3;--line:#262b36;--bg:#0f1115;--paper:#171a21;--accent:#34d1c4;--red:#ff7b7b;--green:#48d18b;--amber:#e6b455;--amber-ink:#e6b455}
 *{box-sizing:border-box}
 body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:var(--ink);background:var(--bg);line-height:1.5}
 a{color:var(--accent)}
@@ -2060,6 +2188,7 @@ textarea{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.82rem}
 .inline{display:flex;gap:.5rem;align-items:center}
 .inline input[type=text]{flex:1}
 .inline select{width:auto}
+.themeswitch{margin-left:.6rem;width:auto;padding:.3rem .5rem;font-size:.85rem}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:1rem}
 .panel{border:1px solid var(--line);border-radius:10px;padding:1rem 1.2rem;margin:1rem 0;background:var(--paper)}
 .error{border:1px solid var(--red);border-radius:10px;padding:.8rem 1rem;background:#fbeeec;color:var(--red)}
@@ -3519,14 +3648,14 @@ fn seed_authz(st: &Arc<AppState>) {
         for u in users {
             if u.roles.iter().any(|r| r == "admin" || r == "platform-admin") {
                 let t = user_is(&u.email, "admin", &format!("tenant:{}", u.tenant));
-                let _ = rel.write(store.conn(), &t);
+                let _ = rel.write(&store, &t);
             }
         }
     }
     if let Ok(apis) = store.list() {
         for a in apis {
             let t = api_belongs_to(&a.id, &a.tenant);
-            let _ = rel.write(store.conn(), &t);
+            let _ = rel.write(&store, &t);
         }
     }
 }
@@ -4664,9 +4793,35 @@ async fn logout(
 /// certificates **required**; none set → plain HTTP exactly as before; some set → a clear error
 /// and a non-zero exit, never a silent downgrade.
 pub async fn serve(db_path: &PathBuf, addr: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let store = Store::open(db_path)?;
+    // `IRONSTONE_DB_URL` selects Postgres; unset or empty keeps the SQLite file exactly as before.
+    // The URL carries the role's password, so the startup line names the backend, never the URL.
+    let store = match std::env::var("IRONSTONE_DB_URL") {
+        Ok(url) if !url.trim().is_empty() => {
+            let store = Store::connect_pg(url.trim())?;
+            eprintln!("store: {}", store.backend_name());
+            store
+        }
+        _ => {
+            let store = Store::open(db_path)?;
+            eprintln!("store: {} {}", store.backend_name(), db_path.display());
+            store
+        }
+    };
+    let store_note = match store.backend_name() {
+        "postgres" => "postgres".to_string(),
+        name => format!("{name} {}", db_path.display()),
+    };
     let target = Target::from_env();
     eprintln!("deploy target: {}", target.describe());
+    let auto_deploy = auto_deploy_from_env();
+    eprintln!(
+        "auto-deploy: {}",
+        if auto_deploy {
+            "on — import and publish deliver through the target"
+        } else {
+            "off"
+        }
+    );
     let admin_api = AdminApi::from_env();
     eprintln!("identity admin API: {}", admin_api.describe());
     let tls_mode = match tls::TlsMode::from_env() {
@@ -4676,12 +4831,13 @@ pub async fn serve(db_path: &PathBuf, addr: &str) -> Result<(), Box<dyn std::err
             return Err(e.into());
         }
     };
-    let relations = { Relations::load(store.conn())? };
+    let relations = Relations::load(&store)?;
     let state = Arc::new(AppState {
         store: Mutex::new(store),
         target,
         relations: Mutex::new(relations),
         admin_api,
+        auto_deploy,
     });
     seed_authz(&state);
     seed_pq_identity(&state);
@@ -4690,10 +4846,7 @@ pub async fn serve(db_path: &PathBuf, addr: &str) -> Result<(), Box<dyn std::err
         tls::TlsMode::Off => {
             eprintln!("tls: off");
             let listener = tokio::net::TcpListener::bind(addr).await?;
-            eprintln!(
-                "ironstone-dashboard listening on http://{addr} (db: {})",
-                db_path.display()
-            );
+            eprintln!("ironstone-dashboard listening on http://{addr} (db: {store_note})");
             axum::serve(listener, app).await?;
         }
         tls::TlsMode::On(paths) => {
@@ -4712,8 +4865,7 @@ pub async fn serve(db_path: &PathBuf, addr: &str) -> Result<(), Box<dyn std::err
                 .parse::<std::net::SocketAddr>()
                 .map_err(|e| format!("--addr {addr}: {e}"))?;
             eprintln!(
-                "ironstone-dashboard listening on https://{addr} (client certificates required, db: {})",
-                db_path.display()
+                "ironstone-dashboard listening on https://{addr} (client certificates required, db: {store_note})"
             );
             let rustls_config = axum_server::tls_rustls::RustlsConfig::from_config(config);
             axum_server::bind_rustls(sock_addr, rustls_config)
@@ -5004,14 +5156,32 @@ mod http_tests {
     }
 
     fn harness_with_admin(admin_api: AdminApi) -> Harness {
+        harness_with(admin_api, false)
+    }
+
+    /// A harness with `IRONSTONE_AUTO_DEPLOY` on, as `serve()` would build it from the environment.
+    fn harness_auto_deploy() -> Harness {
+        harness_with(
+            AdminApi::new(
+                "http://127.0.0.1:9",
+                Some("test-token".to_string()),
+                None,
+                None,
+            ),
+            true,
+        )
+    }
+
+    fn harness_with(admin_api: AdminApi, auto_deploy: bool) -> Harness {
         let dir = temp_dir();
         let store = Store::open_in_memory().expect("in-memory store");
-        let relations = Relations::load(store.conn()).expect("relations");
+        let relations = Relations::load(&store).expect("relations");
         let state = Arc::new(AppState {
             store: Mutex::new(store),
             target: Target::File { dir: dir.clone() },
             relations: Mutex::new(relations),
             admin_api,
+            auto_deploy,
         });
         seed_authz(&state);
         seed_authz(&state); // idempotent: second call must not add a second admin
@@ -5786,6 +5956,74 @@ mod http_tests {
     }
 
     #[tokio::test]
+    async fn auto_deploy_delivers_an_import_and_a_publish_without_a_second_click() {
+        // `IRONSTONE_AUTO_DEPLOY` is read once by `serve()`; the harness passes the same flag.
+        let h = harness_auto_deploy();
+        let cookie = login(&h.app).await;
+
+        // An import is delivered straight away: v1 exists and the gateway is serving it.
+        import_pets(&h.app, &cookie).await;
+        {
+            let store = h.state.store.lock().unwrap();
+            assert_eq!(store.version_count("pets").unwrap(), 1, "the import created v1");
+            let latest = store
+                .latest_deployed("pets")
+                .unwrap()
+                .expect("a successful deployment");
+            assert_eq!(latest.version, 1);
+            assert_eq!(latest.reason, AUTO_DEPLOY_IMPORT_REASON);
+            assert!(latest.ok);
+        }
+        let (st, _, page) = send(&h.app, get("/apis/pets", &cookie)).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(page.contains("The gateway is serving"), "no second click: {page}");
+
+        // Publishing delivers again, as v2, and redirects with the deployment result.
+        let (st, hdrs, _) = send(
+            &h.app,
+            post("/apis/pets/status", form(&[("status", "published")]), &cookie),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        let loc = hdrs
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        assert!(
+            loc.starts_with("/apis/pets?deployed=2&ok="),
+            "publish deploy redirect: {loc}"
+        );
+        {
+            let store = h.state.store.lock().unwrap();
+            assert_eq!(store.version_count("pets").unwrap(), 2, "the publish created v2");
+            let latest = store.latest_deployed("pets").unwrap().expect("a deployment");
+            assert_eq!(latest.version, 2);
+            assert_eq!(latest.reason, AUTO_DEPLOY_PUBLISH_REASON);
+        }
+
+        // Going back to draft does not deploy: only an import or a publish does.
+        let (st, _, _) = send(
+            &h.app,
+            post("/apis/pets/status", form(&[("status", "draft")]), &cookie),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        assert_eq!(h.state.store.lock().unwrap().version_count("pets").unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn auto_deploy_is_off_by_default_so_an_import_only_stores() {
+        // Without the flag (the default, and every other test's harness) an import creates no
+        // version and no deployment: the manual deploy step is unchanged.
+        let h = harness();
+        let cookie = login(&h.app).await;
+        import_pets(&h.app, &cookie).await;
+        let store = h.state.store.lock().unwrap();
+        assert_eq!(store.version_count("pets").unwrap(), 0);
+        assert!(store.latest_deployed("pets").unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn a_store_failure_renders_the_500_page_and_a_bad_traceparent_is_ignored() {
         let h = harness();
         let req = Request::builder()
@@ -5802,7 +6040,11 @@ mod http_tests {
         // Break the schema underneath the handlers: the AppError path renders the 500 page.
         {
             let store = h.state.store.lock().unwrap();
-            store.conn().execute_batch("DROP TABLE consumers").unwrap();
+            store
+                .conn_lite()
+                .expect("sqlite store")
+                .execute_batch("DROP TABLE consumers")
+                .unwrap();
         }
         let (st, _, page) = send(&h.app, get("/consumers", "")).await;
         assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
@@ -5888,14 +6130,13 @@ mod http_tests {
         // a corrupted document in the store: the page says so instead of failing, and shows the raw text
         {
             let store = h.state.store.lock().unwrap();
+            let conn = store.conn_lite().expect("sqlite store");
             for v in [1_i64, 2] {
-                store
-                    .conn()
-                    .execute(
-                        "UPDATE versions SET doc_json = 'not json' WHERE api_id = 'pets' AND version = ?1",
-                        [v],
-                    )
-                    .unwrap();
+                conn.execute(
+                    "UPDATE versions SET doc_json = 'not json' WHERE api_id = 'pets' AND version = ?1",
+                    [v],
+                )
+                .unwrap();
             }
         }
         let (st, _, page) = send(&h.app, get("/apis/pets/versions/3", &cookie)).await;
@@ -6766,6 +7007,52 @@ mod http_tests {
         assert!(body.contains("data-count"), "count-up hook: {body}");
         assert!(body.contains("id-leaving"), "link fade-out: {body}");
         assert!(body.contains("id-js"), "reveal gate class: {body}");
+    }
+
+    #[tokio::test]
+    async fn the_three_skins_are_scoped_data_theme_blocks_with_a_persisted_toggle() {
+        // The three themes the estate ships (../ironexis/themes/*.json), each a scoped token
+        // block: the unscoped `:root` above stays the default, and a skin cannot restyle another.
+        let corporate = "html[data-theme=\"corporate\"]{--ink:#1d1f24;--muted:#61646d;--line:#e3e0d8;--bg:#fbfaf7;--paper:#ffffff;--accent:#2f4f7f;--red:#a52a2a;--green:#1f7a4d;--amber:#9a6b00}";
+        let store = "html[data-theme=\"store\"]{--ink:#241a13;--muted:#7a6350;--line:#f0ddc9;--bg:#fff8f0;--paper:#ffffff;--accent:#b4471f;--red:#b3261e;--green:#2f7d32;--amber:#a86200}";
+        let merix = "html[data-theme=\"merixconnect\"]{--ink:#e8eaf0;--muted:#98a0b3;--line:#262b36;--bg:#0f1115;--paper:#171a21;--accent:#34d1c4;--red:#ff7b7b;--green:#48d18b;--amber:#e6b455;--amber-ink:#e6b455}";
+        for block in [corporate, store, merix] {
+            assert!(STYLE.contains(block), "skin block missing: {block}");
+        }
+        assert!(
+            STYLE.starts_with(":root{--ink:#0f1b2d;"),
+            "the default tokens stay unscoped, so no skin has to be chosen to be readable"
+        );
+
+        // `/theme.js` applies the saved skin before the stylesheet paints; the header carries the
+        // switch with the same ids as the CSS and the same localStorage key.
+        let h = harness();
+        let (st, hdrs, js) = send(&h.app, get("/theme.js", "")).await;
+        assert_eq!(st, StatusCode::OK);
+        let ct = hdrs
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct.starts_with("text/javascript"), "content-type: {ct}");
+        assert!(js.contains("iron_dash_theme"), "the persisted key: {js}");
+        assert!(js.contains("setAttribute('data-theme'"), "{js}");
+
+        let (st, _, page) = send(&h.app, get("/login", "")).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(
+            page.contains("id=\"theme-switch\""),
+            "the skin switch is in the header: {page}"
+        );
+        for id in ["corporate", "store", "merixconnect"] {
+            assert!(
+                page.contains(&format!("<option value=\"{id}\"")),
+                "{id} option: {page}"
+            );
+        }
+        assert!(
+            page.contains("<script src=\"/theme.js\"></script>"),
+            "the skin bootstrap is in the head: {page}"
+        );
     }
 
     #[tokio::test]

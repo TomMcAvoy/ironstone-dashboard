@@ -9,6 +9,9 @@ chacha20poly1305 = "0.11.0"
 hex = "0.4.3"
 ml-dsa = { version = "0.1.2", features = ["alloc", "getrandom"] }
 ml-kem = { version = "0.3.4", features = ["alloc", "getrandom"] }
+# The synchronous client behind a Mutex: the store API is synchronous and called from handlers
+# that never await it, so a blocking `Client` keeps all ~60 method signatures unchanged.
+postgres = "0.19"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 rustls = "0.23"
 rustls-pemfile = "2"

@@ -44,6 +44,8 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    #[error("postgres error: {0}")]
+    Pg(#[from] postgres::Error),
     #[error("{0}")]
     Invalid(String),
 }
