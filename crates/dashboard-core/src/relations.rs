@@ -30,8 +30,8 @@ struct TypeDef {
 
 struct RelationDef {
     name: &'static str,
-    /// `(implies, via_parent_relation, parent_type)` — `implies: None` means a direct tuple only.
-    implied_by: &'static [(&'static str)],
+    /// The relations on the same object that imply this one (a user with any of them has this).
+    implied_by: &'static [&'static str],
     /// `(relation_on_parent, parent_type)` for `tenant->member` style derivations.
     via: &'static [(&'static str, &'static str)],
 }

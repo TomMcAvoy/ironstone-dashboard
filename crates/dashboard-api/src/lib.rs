@@ -24,7 +24,7 @@ use dashboard_core::PqIdentity;
 use axum::{Json, Router};
 use dashboard_core::model::{Method, Mock, Policies, Preset, Quota, RateLimit, Status};
 use dashboard_core::{otel, simulate_with};
-use dashboard_core::relations::{api_belongs_to, consumer_belongs_to, user_is};
+use dashboard_core::relations::{api_belongs_to, user_is};
 use dashboard_core::{
     check_reason, diff_documents, document_text, export_document, export_yaml, import_document,
     sha256_hex, DeployOutcome, NewDeployment, Relations, Store, Target, UserRow,
@@ -1429,8 +1429,11 @@ async fn pq_rotate(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Resul
     let now = dashboard_core::now_rfc3339();
     // Cedar decides: one admin, MFA, and the seed in hand — the dashboard holds the seed, so
     // `holdsSeed` is true only because the identity exists in the store.
-    let (actor, _) = authz_actor(&st, &headers);
+    let (actor, principal) = authz_actor(&st, &headers);
     let mode = authz_mode(&st);
+    if let Some(decision) = require_session(&st, &principal, "a key rotation", "pq-identity") {
+        return Ok(forbidden("Rotation denied", &decision, "/pq"));
+    }
     let tenant_ref = dashboard_core::authz::TenantRef::active("default");
     let decision = dashboard_core::authz::rotate_key(&actor, &tenant_ref, true);
     {
@@ -1469,8 +1472,11 @@ async fn export_sig(
         return Ok(not_found(&format!("no API with id '{id}'")));
     };
     // Cedar decides: a signed export is the provisioning document under the PQ identity.
-    let (actor, _) = authz_actor(&st, &headers);
+    let (actor, principal) = authz_actor(&st, &headers);
     let mode = authz_mode(&st);
+    if let Some(decision) = require_session(&st, &principal, "an export", &api.id) {
+        return Ok(forbidden("Signed export denied", &decision, &format!("/apis/{}", api.id)));
+    }
     let tenant_ref = dashboard_core::authz::TenantRef::active(&api.tenant);
     let decision = dashboard_core::authz::export_signed(&actor, &tenant_ref, &api_ref_of(&api), &api.tenant);
     {
@@ -1709,7 +1715,7 @@ fn authz_actor(
 /// Idempotent: `INSERT OR IGNORE` on the tuples and a user count check.
 fn seed_authz(st: &Arc<AppState>) {
     let now = dashboard_core::now_rfc3339();
-    let mut store = st.store.lock().unwrap();
+    let store = st.store.lock().unwrap();
     if store.user_count().unwrap_or(1) == 0 {
         let email = std::env::var("IRONSTONE_ADMIN_EMAIL").unwrap_or_else(|_| "admin@localhost".into());
         let password =
@@ -1814,6 +1820,13 @@ fn deliver(
     let (actor_ctx, principal) = authz_actor(st, headers);
     let actor = actor_ctx.name.clone();
     let mode = authz_mode(st);
+    if let Some(decision) = require_session(st, &principal, action, api_id) {
+        return Ok(Some(Delivered {
+            version: None,
+            outcome: None,
+            decision,
+        }));
+    }
     let tenant_ref = dashboard_core::authz::TenantRef::active(&tenant);
     let api_ref = dashboard_core::authz::ApiRef {
         id: api.id.clone(),
@@ -1930,6 +1943,29 @@ fn deliver(
         outcome: Some(outcome),
         decision,
     }))
+}
+
+/// While enforcing, a change needs a session: the settings actor is a dual-run fallback, not an
+/// identity. Returns the denial to show when there is no session, `None` when the caller is
+/// signed in (or when the mode is `would_deny`).
+fn require_session(
+    st: &Arc<AppState>,
+    principal: &Option<String>,
+    action: &str,
+    target: &str,
+) -> Option<dashboard_core::AuthzDecision> {
+    if principal.is_some() || authz_mode(st) != dashboard_core::AuthzMode::Enforce {
+        return None;
+    }
+    let decision = dashboard_core::AuthzDecision {
+        outcome: dashboard_core::AuthzOutcome::Deny,
+        policy_ids: Vec::new(),
+        detail: format!("no session: sign in before {action} while enforcing"),
+    };
+    let store = st.store.lock().unwrap();
+    let now = dashboard_core::now_rfc3339();
+    let _ = store.audit(&now, "dashboard", "authz", target, &decision.audit());
+    Some(decision)
 }
 
 /// 403 with the Cedar decision on the page.
@@ -2541,7 +2577,7 @@ async fn authz_settings(
     Form(form): Form<AuthzSettingsForm>,
 ) -> Result<Response, AppError> {
     let now = dashboard_core::now_rfc3339();
-    let mut store = st.store.lock().unwrap();
+    let store = st.store.lock().unwrap();
     if let Some(mode) = form.mode.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
         store.set_setting("authz.mode", mode)?;
         store.audit(&now, "dashboard", "authz.mode", "authz.mode", mode)?;

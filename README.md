@@ -18,6 +18,8 @@ gateway on the shared host and 8095 to the `scottish-mathematics` site.
 
 ```sh
 cargo test --workspace     # 70 tests
+
+scripts/e2e-authz.sh       # 51 end-to-end checks against a live server (worth running before a release)
 ```
 
 ```sh
