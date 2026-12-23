@@ -5,9 +5,12 @@ edition = "2024"
 
 [dependencies]
 axum = "0.8.9"
+axum-server = { version = "0.8", features = ["tls-rustls"] }
 dashboard-core = { version = "0.1.0", path = "../dashboard-core" }
 hex = "0.4.3"
 maud = "0.28.0"
+rustls = "0.23"
+rustls-pemfile = "2"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1.55.0", features = ["full"] }

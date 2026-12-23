@@ -36,6 +36,10 @@ use dashboard_core::{
 use maud::{html, Html as MaudHtml, DOCTYPE};
 use serde::Deserialize;
 
+/// The dashboard listener's TLS configuration (`IRONSTONE_TLS_*`): HTTPS with a mandatory
+/// client certificate, or plain HTTP when the three variables are unset.
+pub mod tls;
+
 pub static SPAN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 pub struct AppState {
@@ -4654,12 +4658,24 @@ async fn logout(
 /// Bind and serve. `artifacts` is unused today; kept in the signature so `serve()` matches the
 /// other dashboard binaries (scottish-mathematics) and a future static-asset directory is a
 /// one-line change.
+///
+/// TLS is chosen by the environment (`tls::TlsMode`): `IRONSTONE_TLS_CERT`,
+/// `IRONSTONE_TLS_KEY` and `IRONSTONE_TLS_CLIENT_CA` all set → HTTPS on this address with client
+/// certificates **required**; none set → plain HTTP exactly as before; some set → a clear error
+/// and a non-zero exit, never a silent downgrade.
 pub async fn serve(db_path: &PathBuf, addr: &str) -> Result<(), Box<dyn std::error::Error>> {
     let store = Store::open(db_path)?;
     let target = Target::from_env();
     eprintln!("deploy target: {}", target.describe());
     let admin_api = AdminApi::from_env();
     eprintln!("identity admin API: {}", admin_api.describe());
+    let tls_mode = match tls::TlsMode::from_env() {
+        Ok(mode) => mode,
+        Err(e) => {
+            eprintln!("tls: {e}");
+            return Err(e.into());
+        }
+    };
     let relations = { Relations::load(store.conn())? };
     let state = Arc::new(AppState {
         store: Mutex::new(store),
@@ -4670,12 +4686,41 @@ pub async fn serve(db_path: &PathBuf, addr: &str) -> Result<(), Box<dyn std::err
     seed_authz(&state);
     seed_pq_identity(&state);
     let app = router(state);
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    eprintln!(
-        "ironstone-dashboard listening on http://{addr} (db: {})",
-        db_path.display()
-    );
-    axum::serve(listener, app).await?;
+    match tls_mode {
+        tls::TlsMode::Off => {
+            eprintln!("tls: off");
+            let listener = tokio::net::TcpListener::bind(addr).await?;
+            eprintln!(
+                "ironstone-dashboard listening on http://{addr} (db: {})",
+                db_path.display()
+            );
+            axum::serve(listener, app).await?;
+        }
+        tls::TlsMode::On(paths) => {
+            let config = match tls::build_server_config(&paths) {
+                Ok(config) => config,
+                Err(e) => {
+                    eprintln!("tls: {e}");
+                    return Err(e.into());
+                }
+            };
+            eprintln!(
+                "tls: on (client certificates required, CA {})",
+                paths.client_ca.display()
+            );
+            let sock_addr = addr
+                .parse::<std::net::SocketAddr>()
+                .map_err(|e| format!("--addr {addr}: {e}"))?;
+            eprintln!(
+                "ironstone-dashboard listening on https://{addr} (client certificates required, db: {})",
+                db_path.display()
+            );
+            let rustls_config = axum_server::tls_rustls::RustlsConfig::from_config(config);
+            axum_server::bind_rustls(sock_addr, rustls_config)
+                .serve(app.into_make_service())
+                .await?;
+        }
+    }
     Ok(())
 }
 
