@@ -1,0 +1,464 @@
+{
+  "info": {
+    "_postman_id": "ironstone-test-backends",
+    "name": "Ironstone test backends",
+    "description": "Petstore, JSONPlaceholder and httpbin as served by crates/dashboard-api/examples/mock_upstreams.rs.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "item": [
+    {
+      "name": "health",
+      "item": [
+        {
+          "name": "GET /healthz",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{backend_url}}/healthz"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"json pm.response.json().status == 'ok'\", function () { pm.expect(pm.response.json().status).to.eql(\"ok\"); });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"json pm.response.json().backends.length == 3\", function () { pm.expect(pm.response.json().backends.length).to.eql(3); });"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Petstore",
+      "item": [
+        {
+          "name": "GET /v1/pets (limit 2)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{backend_url}}/v1/pets?limit=2"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"two pets come back\", function () { pm.expect(pm.response.json().items.length).to.eql(2); });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"total is at least the three seeded pets\", function () { pm.expect(pm.response.json().total).to.be.at.least(3); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "POST /v1/pets",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{backend_url}}/v1/pets",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\": \"Postman\", \"tag\": \"runner\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 201\", function () { pm.response.to.have.status(201); });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"the new pet has an id\", function () { pm.expect(pm.response.json().id).to.be.above(0); });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"the default status is available\", function () { pm.expect(pm.response.json().status).to.eql('available'); });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set('pet_id', String(pm.response.json().id));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "GET /v1/pets/{{pet_id}}",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{backend_url}}/v1/pets/{{pet_id}}"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"json pm.response.json().name == 'Postman'\", function () { pm.expect(pm.response.json().name).to.eql(\"Postman\"); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "GET /v1/pets/9999 is 404",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{backend_url}}/v1/pets/9999"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 404\", function () { pm.response.to.have.status(404); });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"json pm.response.json().error == 'pet not found'\", function () { pm.expect(pm.response.json().error).to.eql(\"pet not found\"); });"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "JSONPlaceholder",
+      "item": [
+        {
+          "name": "GET /posts",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{backend_url}}/posts"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"three posts\", function () { pm.expect(pm.response.json().length).to.eql(3); });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"json pm.response.json()[0].title == 'sunt aut facere'\", function () { pm.expect(pm.response.json()[0].title).to.eql(\"sunt aut facere\"); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "GET /posts/7",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{backend_url}}/posts/7"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"json pm.response.json().id == 7\", function () { pm.expect(pm.response.json().id).to.eql(7); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "GET /users",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{backend_url}}/users"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"json pm.response.json()[0].username == 'Bret'\", function () { pm.expect(pm.response.json()[0].username).to.eql(\"Bret\"); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "GET /todos",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{backend_url}}/todos"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"the second todo is done\", function () { pm.expect(pm.response.json()[1].completed).to.eql(true); });"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "httpbin",
+      "item": [
+        {
+          "name": "GET /get?q=ironstone",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{backend_url}}/get?q=ironstone"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"json pm.response.json().args.q == 'ironstone'\", function () { pm.expect(pm.response.json().args.q).to.eql(\"ironstone\"); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "GET /headers",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{backend_url}}/headers"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"json has pm.response.json().headers\", function () { pm.expect(pm.response.json().headers).to.not.be.undefined; });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "GET /status/418",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{backend_url}}/status/418"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 418\", function () { pm.response.to.have.status(418); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "POST /anything",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": "{{backend_url}}/anything",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"hello\": \"console\"}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status is 200\", function () { pm.response.to.have.status(200); });"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"json pm.response.json().json.hello == 'console'\", function () { pm.expect(pm.response.json().json.hello).to.eql(\"console\"); });"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "variable": [
+    {
+      "key": "pet_id",
+      "value": "1"
+    }
+  ]
+}

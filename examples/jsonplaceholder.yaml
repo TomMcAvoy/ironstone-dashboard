@@ -1,0 +1,38 @@
+openapi: 3.0.3
+info:
+  title: JSONPlaceholder
+  version: "1.0.0"
+  description: The classic fake REST API (posts, users, todos) — served by examples/mock_upstreams.rs.
+servers:
+  - url: http://127.0.0.1:9101
+paths:
+  /posts:
+    get:
+      operationId: listPosts
+      summary: List posts
+      responses:
+        "200": { description: ok }
+  /posts/{id}:
+    get:
+      operationId: getPost
+      summary: One post
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        "200": { description: ok }
+        "404": { description: not found }
+  /users:
+    get:
+      operationId: listUsers
+      summary: List users
+      responses:
+        "200": { description: ok }
+  /todos:
+    get:
+      operationId: listTodos
+      summary: List todos
+      responses:
+        "200": { description: ok }

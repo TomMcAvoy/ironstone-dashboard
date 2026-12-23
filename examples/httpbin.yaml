@@ -1,0 +1,43 @@
+openapi: 3.0.3
+info:
+  title: httpbin
+  version: "0.9.2"
+  description: The HTTP testing service (echo, status codes) — served locally by examples/mock_upstreams.rs.
+servers:
+  - url: http://127.0.0.1:9101
+paths:
+  /get:
+    get:
+      operationId: getEcho
+      summary: Echo the query string and headers
+      parameters:
+        - name: q
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "200": { description: ok }
+  /headers:
+    get:
+      operationId: getHeaders
+      summary: Echo the request headers
+      responses:
+        "200": { description: ok }
+  /status/{code}:
+    get:
+      operationId: getStatus
+      summary: Answer with the given status code
+      parameters:
+        - name: code
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        "200": { description: ok }
+        "400": { description: bad code }
+  /anything:
+    post:
+      operationId: postAnything
+      summary: Echo the posted JSON
+      responses:
+        "200": { description: ok }
