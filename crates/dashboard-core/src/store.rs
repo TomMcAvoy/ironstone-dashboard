@@ -716,6 +716,60 @@ paths:\n  /pets:\n    get:\n      operationId: listPets\n      responses:\n     
         assert_eq!(store.deployment_totals(Some("globex")).unwrap(), (0, 1));
         assert_eq!(store.deployment_totals(Some("nobody")).unwrap(), (0, 0));
     }
+
+    #[test]
+    fn a_missing_table_is_an_error_on_every_read_and_write() {
+        // Every read that goes through `?` must surface a broken schema as `Err`. An `Ok(None)` /
+        // `Ok(false)` for a dropped table would render as "no such API" — a deletion the operator
+        // never made — which is the one wrong answer a dashboard can give.
+        let checks: Vec<(&str, Box<dyn Fn(&Store) -> bool>)> = vec![
+            ("apis", Box::new(|s| s.list().is_err())),
+            ("apis", Box::new(|s| s.get("pet-store").is_err())),
+            ("apis", Box::new(|s| s.spec_text("pet-store").is_err())),
+            ("apis", Box::new(|s| s.stats().is_err())),
+            ("apis", Box::new(|s| s.list_for_tenant("acme").is_err())),
+            ("apis", Box::new(|s| s.tenants().is_err())),
+            (
+                "routes",
+                Box::new(|s| {
+                    s.set_route_policies("pet-store", "r1", &Policies::default(), "now")
+                        .is_err()
+                }),
+            ),
+            ("consumers", Box::new(|s| s.consumer_for_key("k").is_err())),
+            ("subscriptions", Box::new(|s| s.is_subscribed("c", "a").is_err())),
+            ("settings", Box::new(|s| s.get_setting("k").is_err())),
+            ("versions", Box::new(|s| s.next_version("a").is_err())),
+            ("versions", Box::new(|s| s.get_version("a", 1).is_err())),
+            ("versions", Box::new(|s| s.version_count("a").is_err())),
+            ("sessions", Box::new(|s| s.session_user("sid", "now").is_err())),
+            ("deployments", Box::new(|s| s.deployment_totals(None).is_err())),
+        ];
+        for (table, check) in &checks {
+            let store = Store::open_in_memory().expect("memory store");
+            store
+                .conn()
+                .execute(&format!("DROP TABLE {table}"), [])
+                .unwrap_or_else(|e| panic!("drop {table}: {e}"));
+            assert!(
+                check(&store),
+                "dropping `{table}` must be an error, not an empty answer"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stored_pq_seed_that_is_not_a_key_is_replaced_not_used() {
+        let store = Store::open_in_memory().expect("memory store");
+        store.set_setting("pq_seed", "not-hex").expect("write");
+        let id = store.pq_identity().expect("identity");
+        assert_eq!(
+            store.get_setting("pq_seed").expect("read").as_deref(),
+            Some(id.to_hex().as_str())
+        );
+        // The good seed is used as-is on the next call (no regeneration).
+        assert_eq!(store.pq_identity().expect("identity").to_hex(), id.to_hex());
+    }
 }
 
 impl Store {

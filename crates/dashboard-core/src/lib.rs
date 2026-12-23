@@ -90,3 +90,19 @@ pub fn now_rfc3339() -> String {
         .unwrap_or(0);
     format!("{secs}Z")
 }
+
+#[cfg(test)]
+mod password_tests {
+    use super::*;
+
+    #[test]
+    fn a_stored_value_that_is_not_salt_dollar_hash_is_refused_not_guessed() {
+        assert!(!verify_password("no-separator-here", "pw"), "no `$`: not a stored hash");
+        assert!(!verify_password("salt$abcd", "pw"), "a hash of the wrong length is refused");
+        assert!(!verify_password("", "pw"));
+        // The real shape still verifies: the refusals above are about the shape, not the password.
+        let stored = hash_password("correct horse");
+        assert!(verify_password(&stored, "correct horse"));
+        assert!(!verify_password(&stored, "wrong horse"));
+    }
+}

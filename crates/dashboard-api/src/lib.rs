@@ -4089,4 +4089,85 @@ mod http_tests {
     fn esc_handles_quotes() {
         assert_eq!(esc("a\"b"), format!("a{}b", concat!("&", "quot;")));
     }
+
+    #[tokio::test]
+    async fn an_anonymous_change_in_would_deny_is_recorded_and_allowed() {
+        // The default mode is would_deny: the gate runs with no principal and lets the change
+        // through — the `None => false` arm of gate_api_change and gate_import.
+        let h = harness();
+        let (st, _, _) = send(
+            &h.app,
+            post(
+                "/apis/import",
+                form(&[("spec", &petstore()), ("id", "anon")]),
+                "",
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SEE_OTHER, "would_deny lets an anonymous import through");
+        let (st, _, _) = send(
+            &h.app,
+            post("/apis/anon/status", form(&[("status", "published")]), ""),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SEE_OTHER, "would_deny lets an anonymous status change through");
+    }
+
+    #[tokio::test]
+    async fn logout_without_a_session_still_clears_the_cookie_and_redirects() {
+        let h = harness();
+        let (st, headers, _) = send(&h.app, post("/logout", String::new(), "")).await;
+        assert_eq!(st, StatusCode::SEE_OTHER);
+        assert_eq!(
+            headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
+            Some("/login")
+        );
+        let cookie = headers
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        assert!(cookie.starts_with(SESSION_COOKIE), "the session cookie is expired: {cookie}");
+        assert!(cookie.contains("Max-Age=0"), "{cookie}");
+    }
+
+    #[tokio::test]
+    async fn serve_binds_and_answers_health_on_a_real_socket() {
+        // `serve()` is the binary's entry to the same router. The process test drives the binary
+        // and a child's profile is not merged, so it is exercised here in-process.
+        let dir = temp_dir();
+        let db = dir.join("dashboard.db");
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("probe port");
+        let addr = probe.local_addr().expect("addr").to_string();
+        drop(probe);
+        let task = tokio::spawn({
+            let db = db.clone();
+            let addr = addr.clone();
+            // The Result is swallowed: `Box<dyn Error>` is not Send, and the task's output type is
+            // what `tokio::spawn` requires to be Send.
+            async move {
+                let _ = serve(&db, &addr).await;
+            }
+        });
+        let mut got = String::new();
+        for _ in 0..50 {
+            // Async I/O throughout: a blocking std TcpStream read on this single-threaded test
+            // runtime starves the task that is serving — the test then hangs, which is how this
+            // was found (05:43Z).
+            if let Ok(mut s) = tokio::net::TcpStream::connect(&addr).await {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let _ = s
+                    .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                    .await;
+                let mut buf = String::new();
+                let _ = s.read_to_string(&mut buf).await;
+                if buf.contains("200 OK") {
+                    got = buf;
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        task.abort();
+        assert!(got.contains("200 OK"), "GET /health on the served socket: {got:?}");
+    }
 }

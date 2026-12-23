@@ -873,4 +873,23 @@ paths:
         let seen = handle.join().expect("gateway");
         assert!(seen.ends_with("abcde"), "{seen:?}");
     }
+
+    #[test]
+    fn a_policy_added_to_a_route_that_had_none_reads_as_none_to_the_value() {
+        let old = serde_json::json!({
+            "api": {"title": "Pets", "version": "1"},
+            "routes": [{"id": "r1", "method": "GET", "path": "/pets", "upstream_path": "/pets"}]
+        });
+        let new = serde_json::json!({
+            "api": {"title": "Pets", "version": "1"},
+            "routes": [{"id": "r1", "method": "GET", "path": "/pets", "upstream_path": "/pets",
+                        "policies": {"rate_limit": {"limit": 10}}}]
+        });
+        let lines = diff_documents(&old, &new);
+        assert!(lines.iter().any(|l| l.contains("r1")), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("policy rate_limit: (none) ->")),
+            "a policy missing from the old document is shown as (none): {lines:?}"
+        );
+    }
 }

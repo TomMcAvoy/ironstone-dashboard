@@ -626,4 +626,14 @@ paths:\n  /pets:\n    get:\n      operationId: listPets\n      summary: List pet
         assert_eq!(out.api.upstream, "https://form.internal");
         assert_eq!(out.api.base_path, "/v1");
     }
+
+    #[test]
+    fn a_server_url_supplies_the_upstream_when_the_form_value_is_empty() {
+        let spec = "openapi: 3.0.3\ninfo: {title: Up, version: '1'}\nservers: [{url: 'https://pets.internal/v1'}]\npaths:\n  /pets:\n    get:\n      operationId: listPets\n      responses: {'200': {description: ok}}\n";
+        let out = import_document(spec, None, "", "now").expect("import");
+        assert_eq!(out.api.upstream, "https://pets.internal");
+        assert_eq!(out.api.base_path, "/v1");
+        // the upstream path is the server's base path plus the operation's path
+        assert_eq!(out.api.routes[0].upstream_path, "/v1/pets");
+    }
 }
