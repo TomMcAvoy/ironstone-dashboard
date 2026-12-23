@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use axum::extract::{Form, Path as AxumPath, Query, Request, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -24,9 +24,10 @@ use dashboard_core::PqIdentity;
 use axum::{Json, Router};
 use dashboard_core::model::{Method, Mock, Policies, Preset, Quota, RateLimit, Status};
 use dashboard_core::{otel, simulate_with};
+use dashboard_core::relations::{api_belongs_to, consumer_belongs_to, user_is};
 use dashboard_core::{
     check_reason, diff_documents, document_text, export_document, export_yaml, import_document,
-    sha256_hex, DeployOutcome, NewDeployment, Store, Target,
+    sha256_hex, DeployOutcome, NewDeployment, Relations, Store, Target, UserRow,
 };
 use maud::{html, Html as MaudHtml, DOCTYPE};
 use serde::Deserialize;
@@ -37,6 +38,8 @@ pub struct AppState {
     pub store: Mutex<Store>,
     /// Where a deployment goes: the gateway's provisioning directory, or its admin API.
     pub target: Target,
+    /// The relationship graph (OpenFGA's half of the model), held in this process.
+    pub relations: Mutex<Relations>,
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -55,6 +58,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/pq/rotate", post(pq_rotate))
         .route("/authz", get(authz_page))
         .route("/authz/settings", post(authz_settings))
+        .route("/login", get(login_form).post(login_submit))
+        .route("/logout", post(logout))
         .route("/apis/{id}/export.yaml", get(export_yaml_route))
         .route("/apis/{id}/spec", get(spec_text))
         .route("/apis/{id}/subscribers", post(subscribe))
@@ -480,6 +485,9 @@ async fn import_submit(
                     &id,
                     &format!("{} routes in tenant {tenant}", outcome.report.operations),
                 )?;
+                // the relationship the api:viewer/editor derivations need
+                let mut rels = st.relations.lock().unwrap();
+                let _ = rels.write(store.conn(), &api_belongs_to(&id, &tenant));
             }
             if warnings.is_empty() {
                 Ok(Redirect::to(&format!("/apis/{id}")).into_response())
@@ -1417,11 +1425,11 @@ async fn pq_page(State(st): State<Arc<AppState>>) -> Result<Html<String>, AppErr
     Ok(Html(page("Post-quantum", body)))
 }
 
-async fn pq_rotate(State(st): State<Arc<AppState>>) -> Result<Response, AppError> {
+async fn pq_rotate(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Result<Response, AppError> {
     let now = dashboard_core::now_rfc3339();
     // Cedar decides: one admin, MFA, and the seed in hand — the dashboard holds the seed, so
     // `holdsSeed` is true only because the identity exists in the store.
-    let actor = authz_actor(&st);
+    let (actor, _) = authz_actor(&st, &headers);
     let mode = authz_mode(&st);
     let tenant_ref = dashboard_core::authz::TenantRef::active("default");
     let decision = dashboard_core::authz::rotate_key(&actor, &tenant_ref, true);
@@ -1450,6 +1458,7 @@ async fn pq_rotate(State(st): State<Arc<AppState>>) -> Result<Response, AppError
 /// address in a header.
 async fn export_sig(
     State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Response, AppError> {
     let api = {
@@ -1460,7 +1469,7 @@ async fn export_sig(
         return Ok(not_found(&format!("no API with id '{id}'")));
     };
     // Cedar decides: a signed export is the provisioning document under the PQ identity.
-    let actor = authz_actor(&st);
+    let (actor, _) = authz_actor(&st, &headers);
     let mode = authz_mode(&st);
     let tenant_ref = dashboard_core::authz::TenantRef::active(&api.tenant);
     let decision = dashboard_core::authz::export_signed(&actor, &tenant_ref, &api_ref_of(&api), &api.tenant);
@@ -1635,9 +1644,31 @@ fn stamp_release(mut doc: serde_json::Value, version: i64, reason: &str) -> Stri
     document_text(&doc)
 }
 
-/// Who is acting, and with what roles: the console actor, from settings until the console has a
-/// sign-in (`authz.roles`, `authz.mfa`).
-fn authz_actor(st: &Arc<AppState>) -> dashboard_core::authz::Actor {
+/// The session cookie the console sets on sign-in.
+const SESSION_COOKIE: &str = "iron_dash_session";
+
+fn session_id(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    for part in raw.split(';') {
+        if let Some(v) = part.trim().strip_prefix(&format!("{SESSION_COOKIE}=")) {
+            if !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// The signed-in console user behind the request, if any.
+fn current_user(st: &Arc<AppState>, headers: &HeaderMap) -> Option<UserRow> {
+    let sid = session_id(headers)?;
+    let now = dashboard_core::now_rfc3339();
+    let store = st.store.lock().unwrap();
+    store.session_user(&sid, &now).ok().flatten()
+}
+
+/// The actor the settings describe — used for `would_deny` dual-run and for background work.
+fn settings_actor(st: &Arc<AppState>) -> dashboard_core::authz::Actor {
     let store = st.store.lock().unwrap();
     let roles = store
         .get_setting("authz.roles")
@@ -1651,6 +1682,77 @@ fn authz_actor(st: &Arc<AppState>) -> dashboard_core::authz::Actor {
         .map(|v| !v.trim().eq_ignore_ascii_case("false"))
         .unwrap_or(true);
     dashboard_core::authz::Actor::console(&roles, mfa)
+}
+
+/// Who is acting: the signed-in console user if there is one, otherwise the settings actor.
+/// The second element is the principal name for the relationship check (`user:<email>`), which
+/// exists only for a real sign-in.
+fn authz_actor(
+    st: &Arc<AppState>,
+    headers: &HeaderMap,
+) -> (dashboard_core::authz::Actor, Option<String>) {
+    match current_user(st, headers) {
+        Some(u) => (
+            dashboard_core::authz::Actor {
+                name: u.email.clone(),
+                roles: u.roles.clone(),
+                mfa: u.mfa_enabled,
+                active: u.active,
+            },
+            Some(u.email),
+        ),
+        None => (settings_actor(st), None),
+    }
+}
+
+/// Seed the console user and the relationship tuples the model needs, once, at startup.
+/// Idempotent: `INSERT OR IGNORE` on the tuples and a user count check.
+fn seed_authz(st: &Arc<AppState>) {
+    let now = dashboard_core::now_rfc3339();
+    let mut store = st.store.lock().unwrap();
+    if store.user_count().unwrap_or(1) == 0 {
+        let email = std::env::var("IRONSTONE_ADMIN_EMAIL").unwrap_or_else(|_| "admin@localhost".into());
+        let password =
+            std::env::var("IRONSTONE_ADMIN_PASSWORD").unwrap_or_else(|_| "ironstone".into());
+        let _ = store.create_user(
+            "u-admin",
+            &email,
+            "Console admin",
+            "default",
+            "platform-admin,admin",
+            &dashboard_core::hash_password(&password),
+            &now,
+        );
+        eprintln!("authz: seeded console admin {email} (set IRONSTONE_ADMIN_PASSWORD to change)");
+    }
+    let mut rel = st.relations.lock().unwrap();
+    if let Ok(users) = store.list_users() {
+        for u in users {
+            if u.roles.iter().any(|r| r == "admin" || r == "platform-admin") {
+                let t = user_is(&u.email, "admin", &format!("tenant:{}", u.tenant));
+                let _ = rel.write(store.conn(), &t);
+            }
+        }
+    }
+    if let Ok(apis) = store.list() {
+        for a in apis {
+            let t = api_belongs_to(&a.id, &a.tenant);
+            let _ = rel.write(store.conn(), &t);
+        }
+    }
+}
+
+fn rfc3339_in(seconds: u64) -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+        + seconds;
+    format!("{secs}Z")
+}
+
+fn new_session_id() -> String {
+    format!("s_{}{}", now_millis(), new_hex(8))
 }
 
 /// The Cedar entity attributes the dashboard knows about an API.
@@ -1689,10 +1791,10 @@ struct Delivered {
 /// held only around database work — never across the delivery, which may be a network call.
 fn deliver(
     st: &Arc<AppState>,
+    headers: &HeaderMap,
     api_id: &str,
     doc: serde_json::Value,
     reason: &str,
-    actor: &str,
     action: &str,
 ) -> Result<Option<Delivered>, AppError> {
     let (api, tenant, version, text, sha) = {
@@ -1707,8 +1809,10 @@ fn deliver(
         (api, tenant, version, text, sha)
     };
 
-    // Cedar decides. The same shared policy set the gateway uses, compiled in.
-    let actor_ctx = authz_actor(st);
+    // Both engines decide: Cedar on attributes (MFA, reason, tenant status, approval) and the
+    // relationship graph on "is this principal a deployer of this API".
+    let (actor_ctx, principal) = authz_actor(st, headers);
+    let actor = actor_ctx.name.clone();
     let mode = authz_mode(st);
     let tenant_ref = dashboard_core::authz::TenantRef::active(&tenant);
     let api_ref = dashboard_core::authz::ApiRef {
@@ -1727,20 +1831,47 @@ fn deliver(
         reason: reason.to_string(),
     };
     let ctx = dashboard_core::authz::DeployContext::staging(actor_ctx.mfa, reason);
-    let decision = if action == "rollback" {
+    let relation_name = "deployer";
+    let relation_object = format!("api:{api_id}");
+    let related = match &principal {
+        Some(email) => {
+            let rels = st.relations.lock().unwrap();
+            rels.check(&format!("user:{email}"), relation_name, &relation_object)
+        }
+        None => false,
+    };
+    let cedar = if action == "rollback" {
         dashboard_core::authz::rollback(&actor_ctx, &tenant_ref, &api_ref, &tenant, &release_ref, &ctx)
     } else {
         dashboard_core::authz::deploy(&actor_ctx, &tenant_ref, &api_ref, &tenant, &release_ref, &ctx)
+    };
+    // The second engine's answer is folded in: no relationship, no allow.
+    let decision = if cedar.is_allow() && !related {
+        dashboard_core::AuthzDecision {
+            outcome: dashboard_core::AuthzOutcome::Deny,
+            policy_ids: Vec::new(),
+            detail: format!(
+                "no relationship: user:{} is not {relation_name} of {relation_object}",
+                principal.clone().unwrap_or_else(|| "(no sign-in)".to_string())
+            ),
+        }
+    } else {
+        cedar
     };
     {
         let store = st.store.lock().unwrap();
         let now = dashboard_core::now_rfc3339();
         store.audit(
             &now,
-            actor,
+            &actor,
             "authz",
             api_id,
-            &format!("{} mode={}", decision.audit(), mode.as_str()),
+            &format!(
+                "{} relation={relation_name}:{} mode={}",
+                decision.audit(),
+                if related { "yes" } else { "no" },
+                mode.as_str()
+            ),
         )?;
     }
     if !decision.is_allow() && mode == dashboard_core::AuthzMode::Enforce {
@@ -1754,10 +1885,10 @@ fn deliver(
     {
         let store = st.store.lock().unwrap();
         let now = dashboard_core::now_rfc3339();
-        store.record_version(&tenant, api_id, &text, &sha, reason, actor, &now)?;
+        store.record_version(&tenant, api_id, &text, &sha, reason, &actor, &now)?;
         store.audit(
             &now,
-            actor,
+            &actor,
             "api.version",
             api_id,
             &format!("v{version} {tenant} — {reason}"),
@@ -1774,7 +1905,7 @@ fn deliver(
             version,
             target: &st.target.describe(),
             reason,
-            actor,
+            actor: &actor,
             requested_at: &requested_at,
             finished_at: &finished_at,
             ok: outcome.ok,
@@ -1784,7 +1915,7 @@ fn deliver(
         })?;
         store.audit(
             &finished_at,
-            actor,
+            &actor,
             if outcome.ok {
                 "api.deployed"
             } else {
@@ -1822,6 +1953,7 @@ struct DeployForm {
 
 async fn deploy_api(
     State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Form(form): Form<DeployForm>,
 ) -> Result<Response, AppError> {
@@ -1837,7 +1969,7 @@ async fn deploy_api(
             None => return Ok(not_found(&format!("no API with id '{id}'"))),
         }
     };
-    match deliver(&st, &id, doc, &reason, "dashboard", "deploy")? {
+    match deliver(&st, &headers, &id, doc, &reason, "deploy")? {
         None => Ok(not_found(&format!("no API with id '{id}'"))),
         Some(d) if d.version.is_none() => Ok(forbidden("Deployment denied", &d.decision, &back)),
         Some(d) => {
@@ -1862,6 +1994,7 @@ struct RollbackForm {
 /// the history is linear, and "what was live" stays answerable.
 async fn rollback_api(
     State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Form(form): Form<RollbackForm>,
 ) -> Result<Response, AppError> {
@@ -1883,7 +2016,7 @@ async fn rollback_api(
     let doc: serde_json::Value =
         serde_json::from_str(&old.doc_json).unwrap_or_else(|_| serde_json::json!({}));
     let why = format!("rollback to v{}: {}", form.version, reason);
-    match deliver(&st, &id, doc, &why, "dashboard", "rollback")? {
+    match deliver(&st, &headers, &id, doc, &why, "rollback")? {
         None => Ok(not_found(&format!("no API with id '{id}'"))),
         Some(d) if d.version.is_none() => Ok(forbidden("Rollback denied", &d.decision, &back)),
         Some(d) => {
@@ -1909,6 +2042,7 @@ struct DeployAllForm {
 /// wants a per-API result they can read, not a fan-out they cannot trace.
 async fn deploy_all(
     State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
     Form(form): Form<DeployAllForm>,
 ) -> Result<Response, AppError> {
     let reason = match check_reason(&form.reason) {
@@ -1937,7 +2071,7 @@ async fn deploy_all(
             store.get(id)?.map(|a| export_document(&a))
         };
         let Some(doc) = doc else { continue };
-        if let Some(d) = deliver(&st, id, doc, &reason, "dashboard", "deploy")? {
+        if let Some(d) = deliver(&st, &headers, id, doc, &reason, "deploy")? {
             match (d.version, d.outcome) {
                 (Some(v), Some(out)) => rows.push((tenant.clone(), id.clone(), v, out.ok, out.detail)),
                 _ => rows.push((tenant.clone(), id.clone(), 0, false, d.decision.audit())),
@@ -2217,8 +2351,11 @@ async fn deployments_page(
 
 // ------------------------------------------------------------- authority ----
 
-async fn authz_page(State(st): State<Arc<AppState>>) -> Result<Html<String>, AppError> {
-    let actor = authz_actor(&st);
+async fn authz_page(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Html<String>, AppError> {
+    let (actor, principal) = authz_actor(&st, &headers);
     let mode = authz_mode(&st);
     let (apis, roles_setting, mfa_setting) = {
         let store = st.store.lock().unwrap();
@@ -2325,16 +2462,34 @@ async fn authz_page(State(st): State<Arc<AppState>>) -> Result<Html<String>, App
         }
         div .panel {
             h2 { "Actor" }
+            @if let Some(email) = &principal {
+                p .good { "Signed in as " span .mono { (email) } "." }
+            } @else {
+                p .warn {
+                    "Not signed in — the actor falls back to settings and the relationship check cannot pass. "
+                    a href="/login" { "Sign in" }
+                }
+            }
             p {
                 "Acting as " span .mono { (actor.name) } " with roles " span .mono { (actor.roles.join(",")) }
                 " and MFA " span .mono { (if actor.mfa { "on" } else { "off" }) }
-                ". There is no console sign-in yet, so these come from settings."
             }
             form class="inline" method="post" action="/authz/settings" {
                 label .num { "roles " input type="text" name="roles" value=(roles_setting); }
                 label .num { "mfa " input type="text" name="mfa" value=(mfa_setting); }
                 button .btn type="submit" { "Save actor" }
             }
+        }
+        div .panel {
+            h2 { "Session" }
+            @if principal.is_some() {
+                form class="inline" method="post" action="/logout" {
+                    button .btn.ghost type="submit" { "Sign out" }
+                }
+            } @else {
+                p { a .btn href="/login" { "Sign in" } }
+            }
+            p .hint { "Users and roles live in the users table; the relationship tuples are in the tuples table (OpenFGA shape) and this process evaluates them." }
         }
         div .panel {
             h2 { "Sample decisions" }
@@ -2402,6 +2557,94 @@ async fn authz_settings(
     Ok(Redirect::to("/authz").into_response())
 }
 
+// --------------------------------------------------------------- sign-in ----
+
+async fn login_form() -> Html<String> {
+    let body = html! {
+        h1 { "Sign in" }
+        p .lede { "The console principal. A session lasts 12 hours; the cookie is HttpOnly and SameSite=Lax." }
+        form method="post" action="/login" {
+            label for="email" { "Email" }
+            input id="email" name="email" type="email" placeholder="admin@localhost";
+            label for="password" { "Password" }
+            input id="password" name="password" type="password";
+            button .btn type="submit" { "Sign in" }
+        }
+        p .hint {
+            "Seeded on first run from " span .mono { "IRONSTONE_ADMIN_EMAIL" } " and "
+            span .mono { "IRONSTONE_ADMIN_PASSWORD" } " (defaults admin@localhost / ironstone)."
+        }
+    };
+    Html(page("Sign in", body))
+}
+
+#[derive(Deserialize)]
+struct LoginForm {
+    email: String,
+    password: String,
+}
+
+async fn login_submit(
+    State(st): State<Arc<AppState>>,
+    Form(form): Form<LoginForm>,
+) -> Result<Response, AppError> {
+    let now = dashboard_core::now_rfc3339();
+    let user = {
+        let store = st.store.lock().unwrap();
+        store.user_by_email(&form.email)?
+    };
+    let ok = match &user {
+        Some(u) if u.active => dashboard_core::verify_password(&u.password_hash, &form.password),
+        _ => false,
+    };
+    if !ok {
+        let body = html! {
+            h1 { "Sign in failed" }
+            div .error { p { "Wrong email or password." } }
+            p { a .btn href="/login" { "Try again" } }
+        };
+        return Ok((StatusCode::UNAUTHORIZED, Html(page("Sign in", body))).into_response());
+    }
+    let user = user.unwrap_or_else(|| unreachable!());
+    let sid = new_session_id();
+    let expires = rfc3339_in(12 * 3600);
+    {
+        let store = st.store.lock().unwrap();
+        store.create_session(&sid, &user.id, &now, &expires)?;
+        store.audit(
+            &now,
+            &user.email,
+            "auth.login",
+            &user.id,
+            &format!("session expires {expires}"),
+        )?;
+    }
+    let mut resp = Redirect::to("/authz").into_response();
+    let cookie = format!("{SESSION_COOKIE}={sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age=43200");
+    if let Ok(v) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, v);
+    }
+    Ok(resp)
+}
+
+async fn logout(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    let now = dashboard_core::now_rfc3339();
+    if let Some(sid) = session_id(&headers) {
+        let store = st.store.lock().unwrap();
+        store.delete_session(&sid)?;
+        store.audit(&now, "dashboard", "auth.logout", &sid, "")?;
+    }
+    let mut resp = Redirect::to("/login").into_response();
+    let cookie = format!("{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0");
+    if let Ok(v) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, v);
+    }
+    Ok(resp)
+}
+
 /// Bind and serve. `artifacts` is unused today; kept in the signature so `serve()` matches the
 /// other dashboard binaries (scottish-mathematics) and a future static-asset directory is a
 /// one-line change.
@@ -2409,10 +2652,13 @@ pub async fn serve(db_path: &PathBuf, addr: &str) -> Result<(), Box<dyn std::err
     let store = Store::open(db_path)?;
     let target = Target::from_env();
     eprintln!("deploy target: {}", target.describe());
+    let relations = { Relations::load(store.conn())? };
     let state = Arc::new(AppState {
         store: Mutex::new(store),
         target,
+        relations: Mutex::new(relations),
     });
+    seed_authz(&state);
     let app = router(state);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     eprintln!(

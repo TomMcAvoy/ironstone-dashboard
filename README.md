@@ -17,7 +17,7 @@ Port **8096** sits in the project dev-server range (8081–8099); 8080 belongs t
 gateway on the shared host and 8095 to the `scottish-mathematics` site.
 
 ```sh
-cargo test --workspace     # 60 tests
+cargo test --workspace     # 70 tests
 ```
 
 ```sh
@@ -93,6 +93,13 @@ The short version:
   recorded, only the readout is thin), RBAC/SSO login on the dashboard itself, environments and
   promote, GraphQL/asyncAPI, subscription-level plans and tiers, cache TTL and
   circuit-breaker/timeout configuration, alerting, and the designer canvas.
+- **Sign-in, roles and relationships** — console users live in the `users` table (seeded on first
+  run from `IRONSTONE_ADMIN_EMAIL` / `IRONSTONE_ADMIN_PASSWORD`), sessions in `sessions`
+  (HttpOnly cookie, 12 h), and the OpenFGA-shaped relationship tuples in `tuples`
+  (`user:admin@localhost` is `admin` of `tenant:default`; `tenant:default` owns `api:pets`). The
+  relationship graph is evaluated in-process by
+  [`relations.rs`](../ironstone-dashboard/crates/dashboard-core/src/relations.rs:1) with
+  OpenFGA's semantics (direct, userset, implications, `tenant->member` derivation).
 - **Authorization (Cedar)** — the shared policy set
   ([`ironstone-gateway-core/plans/authz/cedar/gateway.cedar`](../../ironstone-gateway-core/plans/authz/cedar/gateway.cedar),
   copied to `policies/cedar/`) is compiled into the binary and evaluated on every **deploy**,
@@ -104,13 +111,16 @@ The short version:
 
 ## Honest limits
 
-- **No authentication on the dashboard yet.** It binds to loopback and records the actor as
-  `dashboard`, with roles and MFA from the `authz.roles` / `authz.mfa` settings — so the
-  authorization decision is real, but the identity behind it is not. The estate's identity
-  gateway is where the sign-in belongs; until that is wired, do not expose it beyond
-  `127.0.0.1`. The OpenFGA relationship half is written (the model is in
-  [`ironstone-gateway-core/plans/authz/openfga`](../../ironstone-gateway-core/plans/authz/openfga/model.fga))
-  but no tuple store is called by this console yet.
+- **The sign-in is local, not the estate IdP.** A username and a salted SHA-256 password in the
+  `users` table, not OIDC against the gateway — replacing it is the next step, and the actor
+  already flows from the session so the decision does not change. Without a session the actor
+  falls back to the settings actor and the relationship check cannot pass (`would_deny` records
+  it; `enforce` refuses).
+- **The relationship graph is in-process, not a running OpenFGA.** The tuples and the model are
+  OpenFGA's (`policies/openfga/model.fga`) and the evaluator implements its semantics for the
+  types the dashboard uses; pointing `check` at a real OpenFGA store is a swap of that one
+  function. Only `deploy`, `rollback`, signed export and PQ rotation are gated so far — the
+  other mutations still run on the settings actor.
 - **Keys are pilot-grade.** `new_api_key()` mixes the clock and a counter; the gateway's own
   key store is where production keys are minted.
 - **The playground simulates; it does not proxy.** It evaluates the route table and policies

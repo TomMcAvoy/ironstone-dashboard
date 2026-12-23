@@ -116,6 +116,35 @@ CREATE TABLE IF NOT EXISTS deployments (
 );
 
 CREATE INDEX IF NOT EXISTS deployments_by_api ON deployments(api_id, id DESC);
+
+-- Console users. A user is the principal of an authorization decision; roles are the Cedar
+-- attribute `roles`, the tenant is the string it compares against the resource's.
+CREATE TABLE IF NOT EXISTS users (
+    id            TEXT PRIMARY KEY,
+    email         TEXT NOT NULL UNIQUE,
+    display_name  TEXT NOT NULL,
+    tenant        TEXT NOT NULL DEFAULT 'default',
+    roles         TEXT NOT NULL DEFAULT 'admin',
+    password_hash TEXT NOT NULL,
+    mfa_enabled   INTEGER NOT NULL DEFAULT 1,
+    active        INTEGER NOT NULL DEFAULT 1,
+    created_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    id         TEXT PRIMARY KEY,
+    user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+
+-- OpenFGA-shaped relationship tuples (see relations.rs): subject, relation, object.
+CREATE TABLE IF NOT EXISTS tuples (
+    subject  TEXT NOT NULL,
+    relation TEXT NOT NULL,
+    object   TEXT NOT NULL,
+    PRIMARY KEY (subject, relation, object)
+);
 "#;
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -167,6 +196,20 @@ pub struct DeploymentRow {
     pub http_status: Option<i64>,
     pub detail: String,
     pub gateway_ref: Option<String>,
+}
+
+/// A console user: the principal of an authorization decision.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct UserRow {
+    pub id: String,
+    pub email: String,
+    pub display_name: String,
+    pub tenant: String,
+    pub roles: Vec<String>,
+    pub mfa_enabled: bool,
+    pub active: bool,
+    pub password_hash: String,
+    pub created_at: String,
 }
 
 /// What a caller records after a deployment attempt.
@@ -976,6 +1019,144 @@ impl Store {
             Some(r) => Some(r?),
             None => None,
         })
+    }
+
+    // ------------------------------------------------------------ users ----
+
+    pub fn create_user(
+        &self,
+        id: &str,
+        email: &str,
+        display_name: &str,
+        tenant: &str,
+        roles: &str,
+        password_hash: &str,
+        now: &str,
+    ) -> Result<(), Error> {
+        self.conn.execute(
+            "INSERT INTO users (id, email, display_name, tenant, roles, password_hash, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(email) DO UPDATE SET
+               display_name=excluded.display_name, tenant=excluded.tenant, roles=excluded.roles,
+               password_hash=excluded.password_hash",
+            params![id, email, display_name, tenant, roles, password_hash, now],
+        )?;
+        Ok(())
+    }
+
+    fn user_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<UserRow> {
+        let roles: String = r.get(4)?;
+        Ok(UserRow {
+            id: r.get(0)?,
+            email: r.get(1)?,
+            display_name: r.get(2)?,
+            tenant: r.get(3)?,
+            roles: roles
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            mfa_enabled: r.get::<_, i64>(5)? != 0,
+            active: r.get::<_, i64>(6)? != 0,
+            password_hash: r.get(7)?,
+            created_at: r.get(8)?,
+        })
+    }
+
+    pub fn list_users(&self) -> Result<Vec<UserRow>, Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, email, display_name, tenant, roles, mfa_enabled, active, password_hash,
+                    created_at FROM users ORDER BY email",
+        )?;
+        let rows = stmt.query_map([], Self::user_row)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn user_by_email(&self, email: &str) -> Result<Option<UserRow>, Error> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, email, display_name, tenant, roles, mfa_enabled, active, password_hash,
+                        created_at FROM users WHERE lower(email) = lower(?1)",
+                params![email.trim()],
+                Self::user_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn user_by_id(&self, id: &str) -> Result<Option<UserRow>, Error> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, email, display_name, tenant, roles, mfa_enabled, active, password_hash,
+                        created_at FROM users WHERE id = ?1",
+                params![id],
+                Self::user_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn user_count(&self) -> Result<i64, Error> {
+        let n: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
+        Ok(n)
+    }
+
+    pub fn set_user_roles(&self, id: &str, roles: &str) -> Result<bool, Error> {
+        let n = self.conn.execute(
+            "UPDATE users SET roles = ?2 WHERE id = ?1",
+            params![id, roles],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn set_user_mfa(&self, id: &str, on: bool) -> Result<bool, Error> {
+        let n = self.conn.execute(
+            "UPDATE users SET mfa_enabled = ?2 WHERE id = ?1",
+            params![id, on as i64],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn create_session(
+        &self,
+        id: &str,
+        user_id: &str,
+        now: &str,
+        expires_at: &str,
+    ) -> Result<(), Error> {
+        self.conn.execute(
+            "INSERT INTO sessions (id, user_id, created_at, expires_at) VALUES (?1,?2,?3,?4)",
+            params![id, user_id, now, expires_at],
+        )?;
+        Ok(())
+    }
+
+    /// The user behind a session id, if the session exists, has not expired, and the user is
+    /// still active.
+    pub fn session_user(&self, session_id: &str, now: &str) -> Result<Option<UserRow>, Error> {
+        let user_id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT user_id FROM sessions WHERE id = ?1 AND expires_at > ?2",
+                params![session_id, now],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match user_id {
+            None => Ok(None),
+            Some(id) => Ok(self.user_by_id(&id)?.filter(|u| u.active)),
+        }
+    }
+
+    pub fn delete_session(&self, session_id: &str) -> Result<bool, Error> {
+        let n = self
+            .conn
+            .execute("DELETE FROM sessions WHERE id = ?1", params![session_id])?;
+        Ok(n > 0)
     }
 
     /// How many deployments have succeeded / failed, for one tenant or for the whole estate.
