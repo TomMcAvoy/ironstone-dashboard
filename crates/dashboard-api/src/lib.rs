@@ -26,7 +26,9 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use dashboard_core::PqIdentity;
 use axum::{Json, Router};
-use dashboard_core::model::{Method, Mock, Policies, Preset, Quota, RateLimit, Status};
+use dashboard_core::model::{
+    Method, Mock, MtlsPolicy, Policies, Preset, Quota, RateLimit, Status, DEFAULT_TRUST_ANCHOR,
+};
 use dashboard_core::{otel, simulate_with};
 use dashboard_core::relations::{api_belongs_to, user_is};
 use dashboard_core::{
@@ -838,6 +840,13 @@ async fn api_detail(
                                         label {
                                             input type="checkbox" name="pq_required" checked[r.policies.pq_required] { " " } "Require post-quantum envelope (ML-KEM-768)"
                                         }
+                                        label {
+                                            input type="checkbox" name="mtls_enabled" checked[r.policies.mtls.is_some()] { " " } "Require a client certificate (mTLS)"
+                                        }
+                                        label .num {
+                                            "trust anchor "
+                                            input type="text" name="mtls_trust_anchor" value=(r.policies.mtls.as_ref().map(|m| m.trust_anchor.as_str()).unwrap_or(DEFAULT_TRUST_ANCHOR));
+                                        }
                                         button .btn type="submit" { "Save policies" }
                                     }
                                 }
@@ -976,6 +985,10 @@ struct PoliciesForm {
     mock_body: Option<String>,
     #[serde(default)]
     pq_required: Option<String>,
+    #[serde(default)]
+    mtls_enabled: Option<String>,
+    #[serde(default)]
+    mtls_trust_anchor: Option<String>,
 }
 
 async fn set_policies(
@@ -1034,7 +1047,25 @@ async fn set_policies(
             None
         },
         pq_required: form.pq_required.is_some(),
-        mtls: existing_mtls,
+        // The client-certificate requirement is edited here like every other security switch:
+        // untick it and the API no longer asks for one. The trust anchor is a *name*, not a path.
+        mtls: if form.mtls_enabled.is_some() {
+            Some(MtlsPolicy {
+                trust_anchor: form
+                    .mtls_trust_anchor
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(DEFAULT_TRUST_ANCHOR)
+                    .to_string(),
+                require_uri_san: existing_mtls
+                    .as_ref()
+                    .map(|m| m.require_uri_san)
+                    .unwrap_or(false),
+            })
+        } else {
+            None
+        },
     };
     {
         let now = dashboard_core::now_rfc3339();

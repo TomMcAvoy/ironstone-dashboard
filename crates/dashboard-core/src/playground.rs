@@ -222,8 +222,15 @@ paths:
         '200': {description: ok}
 "#;
 
+    /// The fixture: an imported spec, with the secure template's post-quantum requirement turned
+    /// off — these tests are about routing, keys and the upstream path. The 426 edge has its own
+    /// tests in `pq_tests`.
     fn api() -> Api {
-        import_document(SPEC, None, "", "now").unwrap().api
+        let mut api = import_document(SPEC, None, "", "now").unwrap().api;
+        for r in &mut api.routes {
+            r.policies.pq_required = false;
+        }
+        api
     }
 
     #[test]
@@ -298,8 +305,16 @@ paths:
         '200': {description: ok}
 "#;
 
+    /// The same fixture shape as `tests::api`: the post-quantum requirement and the request
+    /// validation of the secure template are opted out of — these tests exercise validation, the
+    /// mock and the base path, and the one that wants validation turns it back on itself.
     fn api() -> Api {
-        import_document(SPEC, None, "", "now").unwrap().api
+        let mut api = import_document(SPEC, None, "", "now").unwrap().api;
+        for r in &mut api.routes {
+            r.policies.pq_required = false;
+            r.policies.validate_request = false;
+        }
+        api
     }
 
     #[test]

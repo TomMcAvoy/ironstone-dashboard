@@ -114,6 +114,9 @@ pub struct Mock {
     pub body: String,
 }
 
+/// The trust anchor a mutualTLS requirement uses when nobody names another one.
+pub const DEFAULT_TRUST_ANCHOR: &str = "ironstone-internal-ca";
+
 /// The `auth.mtls` assertion's settings — what an OpenAPI `securitySchemes` entry of
 /// `type: mutualTLS` becomes on the route (`policies.mtls`), and what the API's TLS profile asks
 /// for at the handshake.
@@ -157,22 +160,46 @@ pub struct Policies {
 }
 
 impl Default for Policies {
+    /// **The secure-by-default template** (owner, 2026-12-24): a new API starts with every switch
+    /// that *restricts* on and every switch that *relaxes* off. Turning a security feature off is
+    /// a deliberate edit — it lands in the audit line as a `route.policies` change — rather than
+    /// something that has to be remembered to turn on.
     fn default() -> Self {
+        Self::secure()
+    }
+}
+
+impl Policies {
+    /// The template a new API is created with — restrictive by default.
+    ///
+    /// On: caller authentication, a client certificate in the handshake (`auth.mtls`, the internal
+    /// CA), a post-quantum envelope, a rate limit, a daily quota, spike arrest, request validation
+    /// and OpenTelemetry. Off: response cache, CORS, the mock responder — each of those widens
+    /// what the API does, so none is on until somebody asks.
+    pub fn secure() -> Self {
         Self {
             auth_required: true,
             rate_limit: Some(RateLimit {
                 requests: 60,
                 window_seconds: 60,
             }),
-            quota: None,
-            spike_arrest: false,
+            quota: Some(Quota {
+                requests: 100_000,
+                period_seconds: 86_400,
+            }),
+            spike_arrest: true,
             cache: false,
             otel: true,
             cors: false,
-            validate_request: false,
+            validate_request: true,
             mock: None,
-            pq_required: false,
-            mtls: None,
+            pq_required: true,
+            mtls: Some(MtlsPolicy {
+                trust_anchor: DEFAULT_TRUST_ANCHOR.to_string(),
+                // The URI-SAN ↔ entity-id binding is an extra and needs the certificate to carry
+                // it; the anchor check is the requirement, the SAN check is opt-in.
+                require_uri_san: false,
+            }),
         }
     }
 }
@@ -225,7 +252,10 @@ impl Policies {
 /// A named preset applied to every route of an API in one action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Preset {
-    /// Public: no auth, rate limited, CORS, OpenTelemetry on.
+    /// Secure: the template a new API is created with — every switch that restricts is on, every
+    /// one that relaxes is off (`Policies::secure()`).
+    Secure,
+    /// Public: no auth, no client certificate, rate limited, CORS, OpenTelemetry on.
     Public,
     /// Internal: auth, rate limit, daily quota, spike arrest, request validation, OTel.
     Internal,
@@ -236,6 +266,7 @@ pub enum Preset {
 impl Preset {
     pub fn parse(s: &str) -> Option<Preset> {
         match s {
+            "secure" => Some(Preset::Secure),
             "public" => Some(Preset::Public),
             "internal" => Some(Preset::Internal),
             "cached" => Some(Preset::Cached),
@@ -245,6 +276,7 @@ impl Preset {
 
     pub fn policies(self) -> Policies {
         match self {
+            Preset::Secure => Policies::secure(),
             Preset::Public => Policies {
                 auth_required: false,
                 rate_limit: Some(RateLimit { requests: 60, window_seconds: 60 }),
@@ -522,8 +554,34 @@ mod tests {
 
     #[test]
     fn policies_summary() {
+        // The default IS the secure template (owner, 2026-12-24): restrictive by default.
         let p = Policies::default();
-        assert_eq!(p.summary(), "auth · rate 60/60s · otel");
+        assert_eq!(
+            p.summary(),
+            "auth · rate 60/60s · quota 100000/86400s · spike-arrest · otel · validate · \
+             pq-required · mtls ironstone-internal-ca"
+        );
+    }
+
+    #[test]
+    fn a_new_api_starts_from_the_secure_template_and_security_is_opted_out_of() {
+        let p = Policies::secure();
+        assert!(p.auth_required, "caller authentication is on by default");
+        assert!(p.pq_required, "a post-quantum envelope is required by default");
+        assert!(p.validate_request, "request validation is on by default");
+        assert!(p.spike_arrest, "spike arrest is on by default");
+        assert!(p.rate_limit.is_some() && p.quota.is_some());
+        let mtls = p.mtls.as_ref().expect("a client certificate is required by default");
+        assert_eq!(mtls.trust_anchor, DEFAULT_TRUST_ANCHOR);
+        assert!(!p.cache && !p.cors && p.mock.is_none(), "nothing that widens the API is on");
+
+        // Opting out is a preset, not a hidden default: `public` turns the security switches off.
+        let public = Preset::Public.policies();
+        assert!(!public.auth_required);
+        assert!(public.mtls.is_none(), "public has no client-certificate requirement");
+        assert!(!public.pq_required && !public.validate_request);
+        assert!(Preset::parse("secure").is_some());
+        assert_eq!(Preset::parse("secure").unwrap().policies(), p);
     }
 }
 

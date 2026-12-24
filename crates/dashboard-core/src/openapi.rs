@@ -183,7 +183,6 @@ pub fn import_document(
     // the TLS handshake" — Layer 7's `sslAssertion`. It becomes the route's `policies.mtls`, which
     // is the `auth.mtls` assertion. The other scheme types are named in a warning, not silently
     // dropped: `auth_required` is the console's own API-key switch and is not their mapping.
-    const DEFAULT_TRUST_ANCHOR: &str = "ironstone-internal-ca";
     let mut mutual_tls: Vec<(String, MtlsPolicy)> = Vec::new();
     if let Some(schemes) = obj
         .get("components")
@@ -198,7 +197,7 @@ pub fn import_document(
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or(DEFAULT_TRUST_ANCHOR)
+                    .unwrap_or(crate::model::DEFAULT_TRUST_ANCHOR)
                     .to_string();
                 let require_uri_san = scheme
                     .get("x-ironstone-require-uri-san")
@@ -221,7 +220,12 @@ pub fn import_document(
         }
     }
     let root_security = obj.get("security").and_then(Value::as_array);
-    // The policies a route starts from, given the effective `security` for that operation.
+    // The policies a route starts from. The base is the **secure template**
+    // (`Policies::secure()` — client certificate, post-quantum envelope, rate limit, quota, spike
+    // arrest and request validation all on): a spec that says nothing gets the restrictive
+    // default, and turning a security feature off has to be a deliberate edit. A spec that does
+    // declare `security` replaces the template's authentication choice with its own: `mutualTLS`
+    // keeps `auth.mtls`, any other scheme drops it, `security: []` turns authentication off.
     let policies_for = |op: &serde_json::Map<String, Value>| -> Policies {
         let mut policies = Policies::default();
         let Some(requirement_sets) = op
@@ -234,22 +238,30 @@ pub fn import_document(
         if requirement_sets.is_empty() {
             // `security: []` — the operation requires no authentication at all.
             policies.auth_required = false;
+            policies.mtls = None;
             return policies;
         }
         // An array entry is a requirement object (its schemes are ANDed); several entries are
         // alternatives (ORed). `auth.mtls` is recorded when any alternative asks for it.
+        let mut asked_for_mtls = false;
         for set in requirement_sets {
             let Some(fields) = set.as_object() else { continue };
             let named = fields
                 .keys()
                 .find_map(|k| mutual_tls.iter().find(|(n, _)| n == k).map(|(_, p)| p.clone()));
             if let Some(policy) = named {
+                asked_for_mtls = true;
                 policies.mtls = Some(policy);
                 if fields.len() == 1 {
                     // mutualTLS alone is satisfied at the handshake: no API-key step is asked for.
                     policies.auth_required = false;
                 }
             }
+        }
+        if !asked_for_mtls {
+            // The spec chose another scheme (apiKey/http/oauth2/…): that replaces the template's
+            // client-certificate requirement instead of adding to it.
+            policies.mtls = None;
         }
         policies
     };
@@ -607,6 +619,26 @@ paths:\n  /pets:\n    get:\n      operationId: listPets\n      summary: List pet
             .expect("the mutualTLS scheme maps");
         assert_eq!(p.trust_anchor, "partner-ca");
         assert!(p.require_uri_san);
+    }
+
+    #[test]
+    fn an_imported_route_starts_from_the_secure_template() {
+        // A spec that says nothing about security gets the restrictive default (owner,
+        // 2026-12-24): mTLS required, PQ envelope required, validation, spike arrest, quota.
+        let out = import_document(SIMPLE_YAML, None, "", "2026-12-24T00:00:00Z").expect("import");
+        let pets = out.api.routes.iter().find(|r| r.id == "GET:/pets").expect("route");
+        assert!(pets.policies.auth_required);
+        assert!(pets.policies.pq_required, "the secure template requires a PQ envelope");
+        assert!(pets.policies.validate_request);
+        assert!(pets.policies.spike_arrest);
+        assert!(pets.policies.quota.is_some(), "the secure template carries a daily quota");
+        let mtls = pets
+            .policies
+            .mtls
+            .as_ref()
+            .expect("a client certificate is required by default");
+        assert_eq!(mtls.trust_anchor, crate::model::DEFAULT_TRUST_ANCHOR);
+        assert!(!pets.policies.cors, "CORS is not on until somebody asks for it");
     }
 
     #[test]
