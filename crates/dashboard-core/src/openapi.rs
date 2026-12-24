@@ -438,6 +438,7 @@ pub fn export_document(api: &Api) -> Value {
             "base_path": api.base_path,
             "upstream": api.upstream,
             "status": api.status.as_str(),
+            "tls": tls_block(api),
         },
         "spec": {
             "openapi": api.openapi_version,
@@ -456,6 +457,29 @@ pub fn export_document(api: &Api) -> Value {
         })).collect::<Vec<_>>(),
         "generated_at": api.updated_at,
     })
+}
+
+/// The `api.tls` block: what the handshake asks of a caller for this API, at its own name.
+///
+/// The routes carry the `auth.mtls` assertion (`policies.mtls`), but the **handshake** is per
+/// connection and the only thing TLS carries about a request is the SNI — so an API has to have a
+/// name of its own for "ask for a certificate for *this* API" to be a question the handshake can
+/// answer: `<id>.apis.ironstonegateway.com`. If any route requires a certificate the name asks
+/// for one; an API with no such route asks for none.
+fn tls_block(api: &Api) -> Value {
+    let host = format!("{}.apis.ironstonegateway.com", api.id);
+    match api.routes.iter().find_map(|r| r.policies.mtls.as_ref()) {
+        Some(m) => serde_json::json!({
+            "host": host,
+            "client_auth": "required",
+            "trust_anchor": m.trust_anchor,
+            "require_uri_san": m.require_uri_san,
+        }),
+        None => serde_json::json!({
+            "host": host,
+            "client_auth": "none",
+        }),
+    }
 }
 
 /// The same document as YAML, for people who paste YAML into the gateway.
