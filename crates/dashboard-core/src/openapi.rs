@@ -10,7 +10,8 @@
 //! them gets a warning that names it, not a guess.
 
 use crate::model::{
-    match_template, path_param_names, Api, Method, Param, ParamLocation, Policies, Route, Status,
+    match_template, path_param_names, Api, Method, MtlsPolicy, Param, ParamLocation, Policies,
+    Route, Status,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -175,6 +176,84 @@ pub fn import_document(
         warnings.push("no servers[0].url — base path defaults to / and the upstream is the form value".into());
     }
 
+    // ── security: the spec's requirement → the gateway's assertion set ──────────────────────
+    //
+    // `components.securitySchemes` of `type: mutualTLS` (OpenAPI 3.1) plus a `security`
+    // requirement naming it is the spec's way of saying "this API asks for a client certificate in
+    // the TLS handshake" — Layer 7's `sslAssertion`. It becomes the route's `policies.mtls`, which
+    // is the `auth.mtls` assertion. The other scheme types are named in a warning, not silently
+    // dropped: `auth_required` is the console's own API-key switch and is not their mapping.
+    const DEFAULT_TRUST_ANCHOR: &str = "ironstone-internal-ca";
+    let mut mutual_tls: Vec<(String, MtlsPolicy)> = Vec::new();
+    if let Some(schemes) = obj
+        .get("components")
+        .and_then(|c| c.get("securitySchemes"))
+        .and_then(Value::as_object)
+    {
+        for (name, scheme) in schemes {
+            let ty = scheme.get("type").and_then(Value::as_str).unwrap_or("");
+            if ty.eq_ignore_ascii_case("mutualTLS") {
+                let trust_anchor = scheme
+                    .get("x-ironstone-trust-anchor")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(DEFAULT_TRUST_ANCHOR)
+                    .to_string();
+                let require_uri_san = scheme
+                    .get("x-ironstone-require-uri-san")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                mutual_tls.push((
+                    name.clone(),
+                    MtlsPolicy {
+                        trust_anchor,
+                        require_uri_san,
+                    },
+                ));
+            } else if matches!(ty, "apiKey" | "http" | "oauth2" | "openIdConnect") {
+                warnings.push(format!(
+                    "securityScheme '{name}' (type '{ty}') has no gateway assertion mapped yet"
+                ));
+            } else {
+                warnings.push(format!("securityScheme '{name}': unknown type '{ty}'"));
+            }
+        }
+    }
+    let root_security = obj.get("security").and_then(Value::as_array);
+    // The policies a route starts from, given the effective `security` for that operation.
+    let policies_for = |op: &serde_json::Map<String, Value>| -> Policies {
+        let mut policies = Policies::default();
+        let Some(requirement_sets) = op
+            .get("security")
+            .and_then(Value::as_array)
+            .or(root_security)
+        else {
+            return policies;
+        };
+        if requirement_sets.is_empty() {
+            // `security: []` — the operation requires no authentication at all.
+            policies.auth_required = false;
+            return policies;
+        }
+        // An array entry is a requirement object (its schemes are ANDed); several entries are
+        // alternatives (ORed). `auth.mtls` is recorded when any alternative asks for it.
+        for set in requirement_sets {
+            let Some(fields) = set.as_object() else { continue };
+            let named = fields
+                .keys()
+                .find_map(|k| mutual_tls.iter().find(|(n, _)| n == k).map(|(_, p)| p.clone()));
+            if let Some(policy) = named {
+                policies.mtls = Some(policy);
+                if fields.len() == 1 {
+                    // mutualTLS alone is satisfied at the handshake: no API-key step is asked for.
+                    policies.auth_required = false;
+                }
+            }
+        }
+        policies
+    };
+
     let paths = match obj.get("paths").and_then(Value::as_object) {
         Some(p) => p,
         None => {
@@ -286,7 +365,7 @@ pub fn import_document(
                 params,
                 responses,
                 upstream_path: format!("{}{}", if base_path == "/" { "" } else { &base_path }, path),
-                policies: Policies::default(),
+                policies: policies_for(op),
             });
         }
     }
@@ -435,6 +514,122 @@ paths:\n  /pets:\n    get:\n      operationId: listPets\n      summary: List pet
         assert_eq!(pet.params.len(), 1);
         assert!(pet.params[0].required);
         assert_eq!(pet.params[0].location, ParamLocation::Path);
+    }
+
+    #[test]
+    fn a_mutual_tls_security_scheme_becomes_the_auth_mtls_assertion() {
+        let spec = r#"{
+            "openapi":"3.1.0",
+            "info":{"title":"Vault","version":"1"},
+            "components":{"securitySchemes":{
+                "MutualTLS":{"type":"mutualTLS","description":"Requires a valid client certificate during the TLS handshake."},
+                "ApiKey":{"type":"apiKey","in":"header","name":"x-key"}
+            }},
+            "security":[{"MutualTLS":[]}],
+            "paths":{
+                "/secrets":{
+                    "get":{"operationId":"listSecrets","responses":{"200":{"description":"ok"}}},
+                    "post":{"operationId":"putSecret","security":[{"ApiKey":[]}],"responses":{"201":{"description":"created"}}}
+                },
+                "/open":{"get":{"operationId":"open","security":[],"responses":{"200":{"description":"ok"}}}}
+            }
+        }"#;
+        let out = import_document(spec, None, "", "2026-12-24T00:00:00Z").expect("import");
+        let get = out
+            .api
+            .routes
+            .iter()
+            .find(|r| r.id == "GET:/secrets")
+            .expect("the GET route");
+        let mtls = get
+            .policies
+            .mtls
+            .as_ref()
+            .expect("the document's security names mutualTLS");
+        assert_eq!(mtls.trust_anchor, "ironstone-internal-ca");
+        assert!(!mtls.require_uri_san);
+        assert!(
+            !get.policies.auth_required,
+            "mutualTLS alone is the authentication the spec asks for — no API key"
+        );
+        assert!(
+            get.policies.summary().contains("mtls ironstone-internal-ca"),
+            "the route table shows it: {}",
+            get.policies.summary()
+        );
+
+        // The operation's own `security` wins over the document's: ApiKey here, so no mtls.
+        let post = out
+            .api
+            .routes
+            .iter()
+            .find(|r| r.id == "POST:/secrets")
+            .expect("the POST route");
+        assert!(
+            post.policies.mtls.is_none(),
+            "the operation overrides the document's security"
+        );
+
+        // `security: []` — no authentication at all.
+        let open = out
+            .api
+            .routes
+            .iter()
+            .find(|r| r.id == "GET:/open")
+            .expect("the open route");
+        assert!(open.policies.mtls.is_none());
+        assert!(!open.policies.auth_required);
+
+        // The unmapped scheme types are named in a warning, not dropped in silence.
+        assert!(
+            out.report
+                .warnings
+                .iter()
+                .any(|w| w.contains("ApiKey") && w.contains("apiKey")),
+            "{:?}",
+            out.report.warnings
+        );
+    }
+
+    #[test]
+    fn a_mutual_tls_scheme_can_name_its_trust_anchor() {
+        let spec = r#"{
+            "openapi":"3.1.0","info":{"title":"Pay","version":"1"},
+            "components":{"securitySchemes":{"mTLS":{"type":"mutualTLS","x-ironstone-trust-anchor":"partner-ca","x-ironstone-require-uri-san":true}}},
+            "security":[{"mTLS":[]}],
+            "paths":{"/pay":{"post":{"operationId":"pay","responses":{"200":{"description":"ok"}}}}}
+        }"#;
+        let out = import_document(spec, None, "", "2026-12-24T00:00:00Z").expect("import");
+        let p = out.api.routes[0]
+            .policies
+            .mtls
+            .clone()
+            .expect("the mutualTLS scheme maps");
+        assert_eq!(p.trust_anchor, "partner-ca");
+        assert!(p.require_uri_san);
+    }
+
+    #[test]
+    fn an_openapi_3_2_document_imports_with_its_mutual_tls_requirement() {
+        let spec = r#"{
+            "openapi":"3.2.0",
+            "info":{"title":"Ledger","version":"2.0.0"},
+            "components":{"securitySchemes":{"mTLS":{"type":"mutualTLS"}}},
+            "security":[{"mTLS":[]}],
+            "paths":{"/entries":{"get":{"operationId":"entries","responses":{"200":{"description":"ok"}}}}}
+        }"#;
+        let out = import_document(spec, None, "", "2026-12-24T00:00:00Z")
+            .expect("3.2 is a 3.x document");
+        assert_eq!(out.api.openapi_version, "3.2.0");
+        assert!(
+            out.api.routes[0].policies.mtls.is_some(),
+            "a 3.2 mutualTLS scheme maps the same way as 3.1"
+        );
+        assert!(
+            out.report.warnings.iter().all(|w| !w.contains("not 3")),
+            "no version warning for 3.2: {:?}",
+            out.report.warnings
+        );
     }
 
     #[test]

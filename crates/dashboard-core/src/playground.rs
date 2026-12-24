@@ -365,6 +365,7 @@ paths:
             validate_request: false,
             mock: None,
             pq_required: false,
+            mtls: None,
         };
         let r = simulate(&a, Method::Get, "/v1/items/7", true, true);
         assert_eq!(r.status, 200, "{:?}", r.trace);

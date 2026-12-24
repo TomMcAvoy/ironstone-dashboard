@@ -994,6 +994,14 @@ async fn set_policies(
     if let Some(d) = gate_api_change(&st, &headers, &api, "edit", "editor", &id) {
         return Ok(forbidden("Policy edit denied", &d, &format!("/apis/{id}")));
     }
+    // The mutualTLS requirement comes from the spec's `securitySchemes` (the import, `auth.mtls`)
+    // and this form does not edit it yet — keep what the route already carries so an unrelated
+    // policy edit cannot erase the client-certificate requirement.
+    let existing_mtls = api
+        .routes
+        .iter()
+        .find(|r| r.id == form.route)
+        .and_then(|r| r.policies.mtls.clone());
     let policies = Policies {
         auth_required: form.auth_required.is_some(),
         rate_limit: if form.rate_enabled.is_some() {
@@ -1026,6 +1034,7 @@ async fn set_policies(
             None
         },
         pq_required: form.pq_required.is_some(),
+        mtls: existing_mtls,
     };
     {
         let now = dashboard_core::now_rfc3339();

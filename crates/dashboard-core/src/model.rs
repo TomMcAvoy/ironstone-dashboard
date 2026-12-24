@@ -114,6 +114,18 @@ pub struct Mock {
     pub body: String,
 }
 
+/// The `auth.mtls` assertion's settings — what an OpenAPI `securitySchemes` entry of
+/// `type: mutualTLS` becomes on the route (`policies.mtls`), and what the API's TLS profile asks
+/// for at the handshake.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MtlsPolicy {
+    /// The gateway's named trust store the client chain must reach.
+    pub trust_anchor: String,
+    /// Match the certificate's URI SAN to an entity id (`require_uri_san` on the assertion).
+    #[serde(default)]
+    pub require_uri_san: bool,
+}
+
 /// The per-route policy switches the dashboard can edit. These are the gateway's assertions,
 /// named the way the gateway's palette names them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +150,10 @@ pub struct Policies {
     /// PQ TLS session) gets 426 Upgrade Required.
     #[serde(default)]
     pub pq_required: bool,
+    /// The mutualTLS requirement (`auth.mtls`). Present when the spec's effective `security` names
+    /// a `type: mutualTLS` scheme; absent means the route does not ask for a client certificate.
+    #[serde(default)]
+    pub mtls: Option<MtlsPolicy>,
 }
 
 impl Default for Policies {
@@ -156,6 +172,7 @@ impl Default for Policies {
             validate_request: false,
             mock: None,
             pq_required: false,
+            mtls: None,
         }
     }
 }
@@ -193,6 +210,9 @@ impl Policies {
         }
         if self.pq_required {
             parts.push("pq-required".into());
+        }
+        if let Some(m) = &self.mtls {
+            parts.push(format!("mtls {}", m.trust_anchor));
         }
         if parts.is_empty() {
             "none".into()
@@ -236,6 +256,7 @@ impl Preset {
                 validate_request: false,
                 mock: None,
                 pq_required: false,
+                mtls: None,
             },
             Preset::Internal => Policies {
                 auth_required: true,
@@ -248,6 +269,7 @@ impl Preset {
                 validate_request: true,
                 mock: None,
                 pq_required: true,
+                mtls: None,
             },
             Preset::Cached => Policies {
                 auth_required: true,
@@ -260,6 +282,7 @@ impl Preset {
                 validate_request: false,
                 mock: None,
                 pq_required: false,
+                mtls: None,
             },
         }
     }
